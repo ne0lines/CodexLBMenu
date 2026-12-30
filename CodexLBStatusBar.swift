@@ -1,3 +1,4 @@
+import AuthenticationServices
 import CryptoKit
 import AVFoundation
 import UniformTypeIdentifiers
@@ -2673,10 +2674,13 @@ private final class SoundOptions: NSView {
 }
 
 
+private enum SignInAction: Int {
+    case automatic, browser, device, manual, cancel, reactivate, copyCode
+}
+
 private enum SettingsChange {
     case selectMain(String, Int, Int)
-    case addAccount(String)
-    case reauthenticate(String)
+    case signIn(String?, SignInAction)
     case unlock
     case retryEngine
     case launchAtLogin
@@ -2707,7 +2711,30 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
     private let addButton = NSButton(title: "Add Account…", target: nil, action: nil)
     private let unlockButton = NSButton(title: "Unlock…", target: nil, action: nil)
     private let retryButton = NSButton(title: "Retry", target: nil, action: nil)
-    private var adding = false
+    private let spinner = NSProgressIndicator()
+    private let addOptions = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var successUntil: Date?
+    private var engineSummary = ""
+    var signInAnchor: NSWindow { window }
+
+    func showAccounts() {
+        tabs.selectTabViewItem(at: 0)
+        if !window.isVisible { show(appVersion: MenuProfile.version) }
+    }
+
+    func signedIn() {
+        let until = Date().addingTimeInterval(5)
+        successUntil = until
+        engineLabel.stringValue = "✓ Signed in"
+        engineLabel.textColor = .systemGreen
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.successUntil == until else { return }
+            self.successUntil = nil
+            self.engineLabel.stringValue = self.engineSummary
+            self.engineLabel.textColor = .secondaryLabelColor
+        }
+    }
+
     private let launchAtLogin = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
     private let notifications = NSButton(checkboxWithTitle: "Quota and account alerts", target: nil, action: nil)
     private let hotKeyToggle = NSButton(checkboxWithTitle: "Open menu with \(GlobalHotKey.displayString)", target: nil, action: nil)
@@ -3011,7 +3038,12 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         unlockButton.action = #selector(unlock)
         retryButton.target = self
         retryButton.action = #selector(retry)
-        let header = NSStackView(views: [heading, NSView(), retryButton, unlockButton, addButton])
+        let header = NSStackView(views: [heading, NSView(), retryButton, unlockButton, addButton, addOptions])
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        let progress = NSStackView(views: [spinner, engineLabel])
+        progress.spacing = 6
         engineLabel.textColor = .secondaryLabelColor
         engineLabel.font = .systemFont(ofSize: 12)
         engineLabel.lineBreakMode = .byTruncatingTail
@@ -3057,7 +3089,7 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         reserveNote.textColor = .secondaryLabelColor
         reserveNote.font = .systemFont(ofSize: 12)
         reserveNote.preferredMaxLayoutWidth = 460
-        for view in [header, engineLabel, mainRow, limitRow, reserveNote, scroll, footer] as [NSView] {
+        for view in [header, progress, mainRow, limitRow, reserveNote, scroll, footer] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             page.addSubview(view)
             view.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 20).isActive = true
@@ -3065,8 +3097,8 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: page.topAnchor, constant: 20),
-            engineLabel.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5),
-            mainRow.topAnchor.constraint(equalTo: engineLabel.bottomAnchor, constant: 18),
+            progress.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5),
+            mainRow.topAnchor.constraint(equalTo: progress.bottomAnchor, constant: 18),
             limitRow.topAnchor.constraint(equalTo: mainRow.bottomAnchor, constant: 12),
             reserveNote.topAnchor.constraint(equalTo: limitRow.bottomAnchor, constant: 8),
             scroll.topAnchor.constraint(equalTo: reserveNote.bottomAnchor, constant: 14),
@@ -3082,7 +3114,7 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
     }
 
     func updateAccounts(_ accounts: [AccountSummary], running: Bool, ready: Bool,
-                        error: String?, pending: Set<String>, adding: Bool,
+                        error: String?, flow: ReauthFlow?, starting: Bool,
                         main: MainAccount?, saving: Bool) {
         let sorted = accounts.sorted(by: accountSort)
         let keepEdits = displayedPolicy == main && main != nil
@@ -3117,17 +3149,32 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         reserveField.isEnabled = mainPopup.isEnabled
         marginField.isEnabled = mainPopup.isEnabled
         updateLimitNote()
-        self.adding = adding
+        let busy = starting || flow != nil
         let online = !MenuProfile.preview && running && error == nil && ready
         let source = MenuProfile.preview ? "Preview · Read-only accounts" : "Local engine"
-        engineLabel.stringValue = error ?? (running ? "\(source) · \(MenuProfile.baseURL)" : "Starting local engine…")
+        engineSummary = error ?? (running ? "\(source) · \(MenuProfile.baseURL)" : "Starting local engine…")
+        if busy || error != nil { successUntil = nil }
+        spinner.isHidden = !busy
+        if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        if successUntil == nil {
+            engineLabel.textColor = .secondaryLabelColor
+            if let flow {
+                engineLabel.stringValue = flow.method == "device"
+                    ? "Code \(flow.userCode ?? "—") copied · \(flow.accountName)"
+                    : "Waiting for sign-in… · \(flow.accountName)"
+            } else {
+                engineLabel.stringValue = starting ? "Starting sign-in…" : engineSummary
+            }
+        }
         engineLabel.toolTip = engineLabel.stringValue
         retryButton.isHidden = running || error == nil
         unlockButton.isHidden = MenuProfile.preview || !running || ready
         addButton.isHidden = !MenuProfile.preview && !online
-        addButton.isEnabled = online
+        addButton.isEnabled = online && !busy
         addButton.toolTip = MenuProfile.preview ? "Sign-in is disabled in read-only preview." : nil
-        addButton.title = adding ? "Resume Sign-in…" : "Add Account…"
+        addButton.title = "Add Account…"
+        configureOptions(addOptions, account: nil, flow: flow, online: online && !starting)
+        addOptions.isHidden = addButton.isHidden
         for row in accountList.arrangedSubviews { row.removeFromSuperview() }
         func append(_ view: NSView) {
             accountList.addArrangedSubview(view)
@@ -3163,12 +3210,14 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
             let state = NSTextField(labelWithString: account.presentation.label)
             state.font = .systemFont(ofSize: 11, weight: .medium)
             state.textColor = account.presentation.tone == .green ? .systemGreen : .secondaryLabelColor
-            let button = NSButton(title: pending.contains(account.accountId) ? "Resume…" : "Sign In Again…",
+            let button = NSButton(title: "Sign In Again…",
                                   target: self, action: #selector(reconnect(_:)))
             button.controlSize = .small
             button.identifier = NSUserInterfaceItemIdentifier(account.accountId)
-            button.isEnabled = online
-            let row = NSStackView(views: [identity, NSView(), state, button])
+            button.isEnabled = online && !busy
+            let options = NSPopUpButton(frame: .zero, pullsDown: true)
+            configureOptions(options, account: account, flow: flow, online: online && !starting)
+            let row = NSStackView(views: [identity, NSView(), state, button, options])
             row.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
             row.spacing = 12
             append(row)
@@ -3218,23 +3267,49 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         onChange(.selectMain(id, reserve, margin))
     }
 
-    @objc private func addAccount() {
-        if adding { onChange(.addAccount("browser")); return }
-        let alert = NSAlert()
-        alert.messageText = "Add a ChatGPT account"
-        alert.informativeText = "Sign in with your browser on this Mac, or use a device code in another browser."
-        alert.addButton(withTitle: "Browser Sign-in")
-        alert.addButton(withTitle: "Device Code")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: onChange(.addAccount("browser"))
-        case .alertSecondButtonReturn: onChange(.addAccount("device"))
-        default: break
+    private func configureOptions(_ popup: NSPopUpButton, account: AccountSummary?, flow: ReauthFlow?, online: Bool) {
+        popup.removeAllItems()
+        popup.isBordered = false
+        popup.bezelStyle = .accessoryBarAction
+        (popup.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        popup.controlSize = .small
+        popup.addItem(withTitle: "")
+        popup.item(at: 0)?.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "Sign-in options")
+        popup.setAccessibilityLabel("Sign-in options")
+        popup.toolTip = "Sign-in options"
+        popup.isEnabled = online && (account == nil || flow == nil || account?.accountId == flow?.accountId)
+        func option(_ title: String, _ action: SignInAction) {
+            let item = NSMenuItem(title: title, action: #selector(signInOption(_:)), keyEquivalent: "")
+            item.tag = action.rawValue
+            item.target = self
+            item.representedObject = flow?.accountId ?? account?.accountId
+            popup.menu?.addItem(item)
+        }
+        if let flow {
+            if flow.method == "device" {
+                option("Open Verification Page", .browser)
+                option("Copy Code", .copyCode)
+            } else {
+                option("Open in Browser", .browser)
+                option("Paste Callback URL…", .manual)
+            }
+            option("Cancel Sign-in", .cancel)
+        } else {
+            option("Open in Browser", .browser)
+            option("Use Device Code", .device)
+            if account?.status == "deactivated" { option("Reactivate Only", .reactivate) }
         }
     }
 
+    @objc private func signInOption(_ item: NSMenuItem) {
+        guard let action = SignInAction(rawValue: item.tag) else { return }
+        onChange(.signIn(item.representedObject as? String, action))
+    }
+
+    @objc private func addAccount() { onChange(.signIn(nil, .automatic)) }
+
     @objc private func reconnect(_ sender: NSButton) {
-        if let id = sender.identifier?.rawValue { onChange(.reauthenticate(id)) }
+        if let id = sender.identifier?.rawValue { onChange(.signIn(id, .automatic)) }
     }
 
     @objc private func unlock() { onChange(.unlock) }
@@ -3332,6 +3407,13 @@ private final class ReauthFlow {
     let intervalSeconds: Int
     let expiresAt: Date
     var pollTask: Task<Void, Never>?
+    var webSession: ASWebAuthenticationSession?
+
+    func closeSession() {
+        let session = webSession
+        webSession = nil
+        session?.cancel()
+    }
 
     init(accountId: String, accountName: String, response: OAuthStartResponse) {
         self.accountId = accountId
@@ -3349,7 +3431,7 @@ private final class ReauthFlow {
 }
 
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, ASWebAuthenticationPresentationContextProviding {
     private let settings = SettingsStore()
     private let engine = EmbeddedEngine()
     private let resetSounds = ResetSounds()
@@ -3366,8 +3448,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var countdownTimer: Timer?
     private var accountMutations: [String: AccountMutation] = [:]
     private var reauthFlows: [String: ReauthFlow] = [:]
-    /// Set while a re-auth instruction alert is modal, so a finished flow can dismiss it.
-    private var activeReauthPromptAccountId: String?
+    private var startingSignIn: UUID?
     private lazy var notifier = StatusNotifier(settings: settings)
     /// Saved-credential login is tried once per server until it succeeds, so a stale password
     /// doesn't hit the server's login rate limiter on every refresh.
@@ -4499,64 +4580,47 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     // MARK: - Re-authentication
 
     private func presentRecoveryOptions(accountId: String) {
-        if let flow = reauthFlows[accountId] {
-            presentReauthInstructions(flow)
-            return
-        }
-        guard authSession?.role == "admin",
-              accountMutations[accountId] == nil,
-              let account = account(withId: accountId) else {
-            return
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Re-authenticate \(accountTitle(account))"
-        var info = "Sign in again with the ChatGPT account \(account.email)."
-        if let reason = account.deactivationReason, !reason.isEmpty {
-            info += "\n\nReason: \(reason)"
-        }
-        info += "\n\nBrowser sign-in needs the Codex LB server to receive the localhost:1455 callback (or you paste the final URL). Device code works from any browser or device."
-        alert.informativeText = info
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Browser Sign-in")
-        alert.addButton(withTitle: "Device Code")
-        let offersReactivate = account.status == "deactivated"
-        if offersReactivate {
-            // The server's reactivate endpoint accepts deactivated (but not reauth_required) accounts.
-            alert.addButton(withTitle: "Reactivate Only")
-        }
-        alert.addButton(withTitle: "Cancel")
-        alert.buttons.last?.keyEquivalent = "\u{1b}"
-
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            startReauth(account: account, method: "browser")
-        case .alertSecondButtonReturn:
-            startReauth(account: account, method: "device")
-        case .alertThirdButtonReturn where offersReactivate:
-            performAccountMutation(accountId: accountId, mutation: .reactivate)
-        default:
-            return
-        }
+        showSettings()
+        settingsWindow?.showAccounts()
+        signIn(accountId, action: .automatic)
     }
 
-    private func startReauth(account: AccountSummary?, method: String) {
-        guard engine.running, authSession?.authenticated == true, authSession?.role == "admin" else { return }
-        let accountId = account?.accountId ?? newAccount
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        settingsWindow?.signInAnchor ?? ASPresentationAnchor()
+    }
+
+    private func signIn(_ id: String?, action: SignInAction) {
+        let accountId = id ?? newAccount
         if let flow = reauthFlows[accountId] {
-            presentReauthInstructions(flow)
+            switch action {
+            case .browser: openBrowser(flow)
+            case .manual:
+                if let url = promptText(title: "Paste callback URL", message: "Paste the complete localhost URL from the failed redirect.", defaultValue: "", secure: true),
+                   !url.isEmpty, reauthFlows[accountId] === flow {
+                    submitManualCallback(url, flow: flow)
+                }
+            case .copyCode:
+                if let code = flow.userCode {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                }
+            case .cancel: cancelReauth(flow)
+            default: break
+            }
             return
         }
-        guard accountMutations[accountId] == nil else {
+        guard engine.running, authSession?.authenticated == true, authSession?.role == "admin",
+              startingSignIn == nil, reauthFlows.isEmpty, accountMutations[accountId] == nil else { return }
+        let account = account(withId: accountId)
+        guard id == nil || account != nil else { return }
+        if action == .reactivate, account?.status == "deactivated" {
+            performAccountMutation(accountId: accountId, mutation: .reactivate)
             return
         }
-        // The server keeps one pending device flow: starting a second one silently drops the first,
-        // which would leave that account stuck on "Signing in..." until its flow expires.
-        if method == "device",
-           let pending = reauthFlows.values.first(where: { $0.method == "device" && $0.accountId != accountId }) {
-            showError("A device sign-in for \(pending.accountName) is already in progress. Finish it, or cancel it from Settings, before starting another.")
-            return
-        }
+        guard [.automatic, .browser, .device].contains(action) else { return }
+        let method = action == .device ? "device" : "browser"
+        let attempt = UUID()
+        startingSignIn = attempt
         accountMutations[accountId] = .reauth
         rebuildMenu(updateVisiblePanel: isMenuOpen)
 
@@ -4564,7 +4628,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             let response: OAuthStartResponse
             do {
                 response = try await client.startOAuth(method: method, accountId: account?.accountId)
+                guard startingSignIn == attempt else { return }
+                startingSignIn = nil
             } catch {
+                guard startingSignIn == attempt else { return }
+                startingSignIn = nil
                 accountMutations.removeValue(forKey: accountId)
                 rebuildMenu(updateVisiblePanel: isMenuOpen)
                 showError("Could not start sign-in: \(error.localizedDescription)")
@@ -4572,7 +4640,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
             let flow = ReauthFlow(accountId: accountId, accountName: account.map(accountTitle) ?? "your ChatGPT account", response: response)
             // The server falls back to device flow if it cannot bind the browser callback port.
-            if flow.method == "browser", flow.authorizationURL == nil {
+            if flow.method == "browser", flow.authorizationURL?.scheme != "https" {
                 accountMutations.removeValue(forKey: accountId)
                 rebuildMenu(updateVisiblePanel: isMenuOpen)
                 showError("The server did not return a sign-in URL.")
@@ -4584,100 +4652,60 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 await self?.pollReauth(flow)
             }
             if flow.method == "device" {
-                if let userCode = flow.userCode {
+                if let code = flow.userCode {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(userCode, forType: .string)
+                    NSPasteboard.general.setString(code, forType: .string)
                 }
-                // Mirrors the dashboard: acknowledge the device flow right after start.
                 if flow.deviceAuthId != nil, flow.userCode != nil {
                     _ = try? await client.completeOAuth(flowId: flow.flowId, deviceAuthId: flow.deviceAuthId, userCode: flow.userCode)
                 }
-                if let url = flow.verificationURL {
-                    NSWorkspace.shared.open(url)
-                }
-            } else if let url = flow.authorizationURL {
-                NSWorkspace.shared.open(url)
+                guard reauthFlows[accountId] === flow else { return }
+                openBrowser(flow)
+            } else if action == .automatic, let url = flow.authorizationURL,
+                      settingsWindow?.signInAnchor.isVisible == true {
+                presentSystemSignIn(flow, url: url)
+            } else {
+                openBrowser(flow)
             }
-            presentReauthInstructions(flow)
         }
     }
 
-    private func presentReauthInstructions(_ flow: ReauthFlow) {
-        guard reauthFlows[flow.accountId] === flow, activeReauthPromptAccountId == nil else {
-            return
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        let remaining = compactRemaining(until: flow.expiresAt)
-        var field: NSTextField?
-
-        if flow.method == "device" {
-            let code = flow.userCode ?? "--"
-            alert.messageText = "Enter code \(code)"
-            alert.informativeText = """
-            Open \(flow.verificationURL?.absoluteString ?? "the verification page") and sign in as \(flow.accountName), then enter the code above (already copied to the clipboard).
-
-            This app detects completion automatically. Expires in \(remaining).
-            """
-            alert.addButton(withTitle: "Continue in Background")
-            alert.addButton(withTitle: "Open Page Again")
-            alert.addButton(withTitle: "Copy Code")
-            alert.addButton(withTitle: "Cancel Sign-in")
-        } else {
-            alert.messageText = "Finish signing in to \(flow.accountName)"
-            alert.informativeText = """
-            Complete the ChatGPT sign-in in your browser. This app detects completion automatically.
-
-            If the browser ends on a page that fails to load (localhost:1455), copy that page's full URL and paste it below. Expires in \(remaining).
-            """
-            let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
-            input.placeholderString = "http://localhost:1455/auth/callback?code=..."
-            alert.accessoryView = input
-            field = input
-            alert.addButton(withTitle: "Submit URL")
-            alert.addButton(withTitle: "Continue in Background")
-            alert.addButton(withTitle: "Open Page Again")
-            alert.addButton(withTitle: "Cancel Sign-in")
-        }
-        if let field {
-            alert.layout()
-            alert.window.initialFirstResponder = field
-        }
-
-        activeReauthPromptAccountId = flow.accountId
-        let response = alert.runModal()
-        activeReauthPromptAccountId = nil
-        // .abort: the flow finished while the alert was open.
-        guard response != .abort, reauthFlows[flow.accountId] === flow else {
-            return
-        }
-
-        let isDevice = flow.method == "device"
-        switch (isDevice, response) {
-        case (true, .alertFirstButtonReturn), (false, .alertSecondButtonReturn):
-            return
-        case (true, .alertSecondButtonReturn), (false, .alertThirdButtonReturn):
-            if let url = isDevice ? flow.verificationURL : flow.authorizationURL {
-                NSWorkspace.shared.open(url)
-            }
-            presentReauthInstructions(flow)
-        case (true, .alertThirdButtonReturn):
-            if let code = flow.userCode {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(code, forType: .string)
-            }
-            presentReauthInstructions(flow)
-        case (false, .alertFirstButtonReturn):
-            let callbackURL = field?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !callbackURL.isEmpty else {
-                presentReauthInstructions(flow)
-                return
-            }
-            submitManualCallback(callbackURL, flow: flow)
-        default:
+    private func openBrowser(_ flow: ReauthFlow) {
+        flow.closeSession()
+        let url = flow.method == "device" ? flow.verificationURL : flow.authorizationURL
+        guard let url, url.scheme == "https", NSWorkspace.shared.open(url) else {
             cancelReauth(flow)
+            showError("Could not open the sign-in page. Try another method in Sign-in options.")
+            return
         }
+    }
+
+    private func presentSystemSignIn(_ flow: ReauthFlow, url: URL) {
+        // The engine owns the HTTP loopback callback. Never intercept a generic http scheme.
+        // Its status endpoint confirms the account before we dismiss the session.
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: nil) { [weak self, weak flow] _, error in
+            Task { @MainActor in
+                guard let self, let flow, self.reauthFlows[flow.accountId] === flow,
+                      flow.webSession != nil else { return }
+                flow.webSession = nil
+                if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                    // The user can also close the sheet just after completing the redirect.
+                    let status = try? await self.client.oauthStatus(flowId: flow.flowId)
+                    guard self.reauthFlows[flow.accountId] === flow else { return }
+                    if status?.status == "success" {
+                        await self.finishReauth(flow, errorMessage: nil)
+                    } else {
+                        self.cancelReauth(flow)
+                    }
+                } else if error != nil {
+                    self.openBrowser(flow)
+                }
+            }
+        }
+        session.presentationContextProvider = self
+        session.prefersEphemeralWebBrowserSession = flow.accountId == newAccount
+        flow.webSession = session
+        if !session.canStart || !session.start() { openBrowser(flow) }
     }
 
     private func submitManualCallback(_ callbackURL: String, flow: ReauthFlow) {
@@ -4688,11 +4716,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     await finishReauth(flow, errorMessage: nil)
                 } else {
                     showError("Sign-in callback was rejected: \(result.errorMessage ?? "unknown error")")
-                    presentReauthInstructions(flow)
                 }
             } catch {
                 showError("Could not submit the callback URL: \(error.localizedDescription)")
-                presentReauthInstructions(flow)
             }
         }
     }
@@ -4742,19 +4768,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         reauthFlows.removeValue(forKey: flow.accountId)
         accountMutations.removeValue(forKey: flow.accountId)
-        if activeReauthPromptAccountId == flow.accountId {
-            NSApp.abortModal()
-            // Let the aborted modal session unwind before showing the result alert.
-            try? await Task.sleep(nanoseconds: 150_000_000)
-        }
+        flow.closeSession()
+        flow.pollTask = nil
+        syncAccounts()
+        if errorMessage == nil { settingsWindow?.signedIn() }
         await refreshWhenIdle(menuWasOpen: isMenuOpen)
-        if let errorMessage {
-            showError("Sign-in failed: \(errorMessage)")
-        } else if flow.accountId == newAccount {
-            showInfo(title: "Signed in", message: "Your ChatGPT account is connected.")
-        } else {
-            showInfo(title: "Re-authenticated", message: "\(flow.accountName) is signed in again.")
-        }
+        if let errorMessage { showError("Sign-in failed: \(errorMessage)") }
     }
 
     private func cancelReauth(_ flow: ReauthFlow) {
@@ -4762,6 +4781,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             return
         }
         // No server-side cancel endpoint exists; the pending flow expires by TTL.
+        flow.closeSession()
         flow.pollTask?.cancel()
         reauthFlows.removeValue(forKey: flow.accountId)
         accountMutations.removeValue(forKey: flow.accountId)
@@ -4769,6 +4789,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func cancelAllReauthFlows() {
+        startingSignIn = nil
+        accountMutations = accountMutations.filter { if case .reauth = $0.value { return false }; return true }
         for flow in Array(reauthFlows.values) {
             cancelReauth(flow)
         }
@@ -5036,23 +5058,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     // MARK: - Settings
 
     @objc private func openSettings() {
-        afterMenuCloses { [weak self] in
-            guard let self else { return }
-            if self.settingsWindow == nil {
-                self.settingsWindow = SettingsWindowController(settings: self.settings) { [weak self] change in
-                    self?.handleSettingsChange(change)
-                }
+        afterMenuCloses { [weak self] in self?.showSettings() }
+    }
+
+    private func showSettings() {
+        if settingsWindow == nil {
+            settingsWindow = SettingsWindowController(settings: settings) { [weak self] change in
+                self?.handleSettingsChange(change)
             }
-            self.syncAccounts()
-            self.settingsWindow?.show(appVersion: MenuProfile.version)
-            self.refreshActivity()
         }
+        syncAccounts()
+        settingsWindow?.show(appVersion: MenuProfile.version)
+        refreshActivity()
     }
 
     private func syncAccounts() {
         settingsWindow?.updateAccounts(overview?.accounts ?? [], running: engine.running,
             ready: overview != nil && (MenuProfile.preview || (authSession?.authenticated == true && authSession?.role == "admin")),
-            error: latestError, pending: Set(reauthFlows.keys), adding: reauthFlows[newAccount] != nil,
+            error: latestError, flow: reauthFlows.values.first, starting: startingSignIn != nil,
             main: mainAccount, saving: savingMain)
     }
 
@@ -5085,8 +5108,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     showError("Could not confirm the main account. " + error.localizedDescription)
                 }
             }
-        case .addAccount(let method): startReauth(account: nil, method: method)
-        case .reauthenticate(let id): presentRecoveryOptions(accountId: id)
+        case .signIn(let id, let action): signIn(id, action: action)
         case .unlock: loginAdmin()
         case .retryEngine:
             latestError = nil

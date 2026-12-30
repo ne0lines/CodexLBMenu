@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from urllib.request import urlopen
 from urllib.parse import urlparse, parse_qs
 from unittest.mock import patch
 
@@ -33,7 +34,7 @@ def exercise(directory):
         payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
         return OAuthTokens("access", "refresh", f"test.{payload}.test")
 
-    def sign_in(account=None):
+    def sign_in(account=None, *, loopback=False):
         data = {"forceMethod": "browser"}
         if account:
             data["accountId"] = account
@@ -41,6 +42,12 @@ def exercise(directory):
         assert response["method"] == "browser"
         state = parse_qs(urlparse(response["authorizationUrl"]).query)["state"][0]
         callback = f"http://localhost:1455/auth/callback?state={state}&code=test"
+        if loopback:
+            server = service._OAUTH_STORE._callback_server
+            port = server._runner.addresses[0][1]
+            with urlopen(callback.replace("localhost:1455", f"127.0.0.1:{port}"), timeout=10) as page:
+                assert page.status == 200
+            return client.get("/api/oauth/status", params={"flowId": response["flowId"]}).raise_for_status().json()["status"]
         reply = client.post("/api/oauth/manual-callback", json={"callbackUrl": callback, "flowId": response["flowId"]})
         return reply.raise_for_status().json()["status"]
 
@@ -67,11 +74,11 @@ def exercise(directory):
         prepare_profile(directory)
         assert check_profile(directory) == (0, 0)
         assert key.read_bytes() == original_key
-        assert sign_in() == "success"
+        assert sign_in(loopback=True) == "success"
         account, = accounts()
         assert sign_in(account["accountId"]) == "success"
         exchange.return_value = fake_tokens("wrong")
-        assert sign_in(account["accountId"]) == "error"
+        assert sign_in(account["accountId"], loopback=True) == "error"
         assert [a["email"] for a in accounts()] == ["first@example.org"]
         flow = client.post("/api/oauth/start", json={"forceMethod": "device"}).raise_for_status().json()
         assert flow["method"] == "device"

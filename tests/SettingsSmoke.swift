@@ -19,7 +19,7 @@ extension SettingsWindowController {
         precondition(sample[0].presentation.label == "Sleeping")
         sample[0].isCurrent = true
         precondition(sample[0].presentation.label == "Active" && sample[1].presentation.label == "Rate limited")
-        updateAccounts(sample, running: true, ready: true, error: nil, pending: [], adding: false,
+        updateAccounts(sample, running: true, ready: true, error: nil, flow: nil, starting: false,
                        main: MainAccount(digest: MainAccount.digest(for: "1"), reserve: 10, buffer: 6), saving: false)
         precondition(mainPopup.numberOfItems == 3 && mainPopup.isEnabled)
         precondition(mainPopup.selectedItem?.representedObject as? String == "1")
@@ -41,6 +41,21 @@ extension SettingsWindowController {
         precondition(copy.usage?.primaryRemainingPercent == 84 && copy.usage?.secondaryRemainingPercent == 91)
         precondition(sample[0].usage?.primaryRemainingPercent == 100)
         precondition(sample[1].forDisplay(policy).withheld == 0)
+        let response = try JSONDecoder().decode(OAuthStartResponse.self, from: Data("""
+        {"method":"browser","flowId":"test","authorizationUrl":"https://example.org/sign-in"}
+        """.utf8))
+        let flow = ReauthFlow(accountId: "1", accountName: "Personal", response: response)
+        updateAccounts(sample, running: true, ready: true, error: nil, flow: flow, starting: false,
+                       main: policy, saving: false)
+        precondition(!spinner.isHidden && engineLabel.stringValue.contains("Waiting for sign-in"))
+        precondition(addOptions.itemTitles.contains("Paste Callback URL…") && !addButton.isEnabled)
+        signedIn()
+        precondition(engineLabel.stringValue == "✓ Signed in")
+        updateAccounts(sample, running: true, ready: true, error: nil, flow: nil, starting: true,
+                       main: policy, saving: false)
+        updateAccounts(sample, running: true, ready: true, error: nil, flow: nil, starting: false,
+                       main: policy, saving: false)
+        precondition(spinner.isHidden && addOptions.itemTitles.contains("Use Device Code"))
         let root = window.contentView!
         precondition(tabs.tabViewType == .topTabsBezelBorder && tabs.numberOfTabViewItems == 4)
         for index in 0...3 {

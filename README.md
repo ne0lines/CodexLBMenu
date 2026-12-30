@@ -41,7 +41,7 @@ The menu refreshes every 30 seconds. Open it with **⌥⌘L** to see individual 
 
 ### Accounts
 
-Sign in with a browser or device code. Select the account to protect, set its reserve and safety margin, then click **Save**.
+Click **Add Account…** or **Sign In Again…** to start sign-in immediately. The account list shows progress and confirms success.
 
 <img src="docs/images/accounts.png" alt="Accounts settings with a fictional main account and reserve controls">
 
@@ -104,11 +104,17 @@ cd CodexLBMenu
 Already running codex-lb? Follow [Switch engines](#switch-engines) before launching the app.
 
 1. Copy **CodexLBMenu.app** from `build/` into Applications and open it. Look for the menu bar item. No window opens automatically.
-2. Choose **Settings → Accounts → Add Account…** and sign in with your browser or a device code. Repeat for additional accounts.
+2. Choose **Settings → Accounts → Add Account…** and follow the macOS sign-in prompt. Repeat for additional accounts.
 3. To protect quota, select a **Main account**, choose the reserve and safety margin, then click **Save**. No account is protected by default.
 4. Point your Codex client at `http://127.0.0.1:2455/backend-api/codex`. The app leaves your client configuration unchanged.
 
 On first launch the engine creates a database and encryption key in a new or empty `~/.codex-lb/` directory. Back them up together. Existing profiles are checked and reused in place. If the directory contains data but the database or key is missing or invalid, startup stops. Check permissions and restore the matching pair from a trusted backup. Do not delete the directory or generate a replacement key.
+
+### Sign-in options
+
+The app requests a private macOS authentication session for new accounts. For **Sign In Again…**, it can reuse an existing browser login. Check the email before approving. The engine rejects a different account during reauthentication.
+
+If the system session cannot start, the app opens your default browser. Use **⋯** next to the sign-in button to choose a browser or device code directly. During sign-in, the menu lets you reopen the page, submit a failed localhost redirect manually or stop waiting. For device sign-in the code is copied automatically. Close any unfinished browser page if you cancel. The pending authorization expires on the server.
 
 ### Optional preview for existing profiles
 
