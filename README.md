@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/images/cover.svg" width="100%" alt="Codex LB Menu — Your usable quota, at a glance.">
   <p><strong>A native macOS menu bar app for running Codex LB across multiple accounts.</strong></p>
-  <p><a href="#read-the-menu-bar">Menu bar</a> &nbsp; · &nbsp; <a href="#settings">Settings</a> &nbsp; · &nbsp; <a href="#getting-started">Getting started</a> &nbsp; · &nbsp; <a href="#switch-engines">Switch engines</a></p>
-  <p><code>macOS 13+</code> &nbsp; <code>Apple Silicon</code> &nbsp; <code>Swift + AppKit</code> &nbsp; <code>codex-lb 1.24.0</code></p>
+  <p><a href="#read-the-menu-bar">Menu bar</a> &nbsp; · &nbsp; <a href="#settings">Settings</a> &nbsp; · &nbsp; <a href="#getting-started">Getting started</a> &nbsp; · &nbsp; <a href="#releases">Releases</a></p>
+  <p><code>macOS 13+</code> &nbsp; <code>Apple Silicon</code> &nbsp; <code>Swift + AppKit</code></p>
 </div>
 
 ## Read the menu bar
@@ -88,7 +88,7 @@ The deduction stops at zero on Orbit. It never uses another account's quota. The
 
 ## Getting started
 
-**No separate codex-lb installation is required.** The app includes the proxy and account sign-in.
+**One app handles sign-in, quota tracking and the local proxy.**
 
 Install Xcode Command Line Tools and [uv](https://docs.astral.sh/uv/getting-started/installation/). On an Apple Silicon Mac, run
 
@@ -99,16 +99,16 @@ cd CodexLBMenu
 ./test.sh
 ```
 
-### First launch
+To create a disk image, run `./build-dmg.sh` without `--app`. The app is signed locally and is not notarized by Apple.
 
-Already running codex-lb? Follow [Switch engines](#switch-engines) before launching the app.
+### First launch
 
 1. Copy **CodexLBMenu.app** from `build/` into Applications and open it. Look for the menu bar item. No window opens automatically.
 2. Choose **Settings → Accounts → Add Account…** and follow the macOS sign-in prompt. Repeat for additional accounts.
 3. To protect quota, select a **Main account**, choose the reserve and safety margin, then click **Save**. No account is protected by default.
 4. Point your Codex client at `http://127.0.0.1:2455/backend-api/codex`. The app leaves your client configuration unchanged.
 
-On first launch the engine creates a database and encryption key in a new or empty `~/.codex-lb/` directory. Back them up together. Existing profiles are checked and reused in place. If the directory contains data but the database or key is missing or invalid, startup stops. Check permissions and restore the matching pair from a trusted backup. Do not delete the directory or generate a replacement key.
+The app creates its encrypted profile automatically. Keep the app running while you use the proxy. Quitting it disconnects clients using port 2455.
 
 ### Sign-in options
 
@@ -116,41 +116,14 @@ The app requests a private macOS authentication session for new accounts. For **
 
 If the system session cannot start, the app opens your default browser. Use **⋯** next to the sign-in button to choose a browser or device code directly. During sign-in, the menu lets you reopen the page, submit a failed localhost redirect manually or stop waiting. For device sign-in the code is copied automatically. Close any unfinished browser page if you cancel. The pending authorization expires on the server.
 
-### Optional preview for existing profiles
-
-```bash
-open -n build/CodexLBMenu.app --args --preview
-```
-
-**DEV** runs a temporary engine on port 12455. It reads existing account details, quota windows and the latest successful request's account ID in read-only mode. Sign-in is disabled in preview. Quit preview before running the tests again.
-
-The build bundles CPython and pinned dependencies, applies the engine patches and signs the app locally. Run `./build-dmg.sh` without `--app` to also create a disk image. Local signing does not include Apple notarization.
-
-## Switch engines
-
-> [!WARNING]
-> The app owns the local proxy. Quitting the app stops it. If your current Codex conversation uses port 2455, switching engines can interrupt it. Keep a separate Terminal open for recovery.
-
-1. Back up the profile, including a consistent SQLite snapshot and its encryption key. Keep your previous service configuration.
-2. Quit DEV. Verify locally that the bundled engine can decrypt the existing account records.
-
-   ```bash
-   engine=build/CodexLBMenu.app/Contents/Resources/Engine
-   "$engine/bin/python3.13" -IB "$engine/menu_engine.py" --check-profile
-   ```
-
-3. Wait for active requests to finish. Stop the previous service and disable its automatic restart. Only one engine should own the profile.
-4. Copy **CodexLBMenu.app** from `build/` into Applications and open it. Unlock local management if prompted. In **Settings → Accounts**, choose a main account and save the limits. An existing saved main account is reused automatically.
-5. Check `curl -fsS http://127.0.0.1:2455/health`, confirm the accounts and send a real request through Codex. Enable **Launch at login** if this is your everyday proxy.
-
-The client endpoint remains `http://127.0.0.1:2455/backend-api/codex`. To switch back, quit the app, confirm that port 2455 is free, then restart your previous service. Keep the current database to preserve refreshed tokens.
-
 <details>
 <summary><strong>Storage, privacy and troubleshooting</strong></summary>
 
+Back up the database and encryption key together. If either is missing or invalid, startup stops to protect your accounts. See the [migration guide](docs/migration.md) for profile checks and recovery.
+
 | Location | Purpose |
 | --- | --- |
-| `~/.codex-lb/store.db` and `encryption.key` | Existing accounts and encrypted credentials |
+| `~/.codex-lb/store.db` and `encryption.key` | Accounts and encrypted credentials |
 | `~/.codex-lb/main-account.json` | Selected account digest, reserve and margin |
 | `~/Library/Application Support/CodexLBMenu/Sounds` | Local copies of selected audio files |
 | macOS Keychain | Saved local management password |
