@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_NAME="CodexLBStatusBar"
+APP_NAME="CodexLBMenu"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATUSBAR_DIR="${ROOT_DIR}"
 APP_VERSION_FILE="${STATUSBAR_DIR}/VERSION"
@@ -25,7 +25,9 @@ ICON_FILE="${STATUSBAR_DIR}/assets/AppIcon.icns"
 DMG_ROOT="${BUILD_DIR}/dmg-root"
 DMG_PATH="${DIST_DIR}/${DMG_FILENAME}"
 
-rm -rf "${BUILD_DIR}" "${DIST_DIR}"
+for output in "$APP_DIR" "$DMG_ROOT"; do
+  if [[ -d "$output" ]]; then python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$output"; fi
+done
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${DIST_DIR}"
 
 # Regenerate the icon only when missing (assets/make-icon.swift is the source).
@@ -36,14 +38,16 @@ if [[ ! -f "${ICON_FILE}" ]]; then
 fi
 cp "${ICON_FILE}" "${RESOURCES_DIR}/AppIcon.icns"
 
+"$ROOT_DIR/engine/bundle.sh" "$RESOURCES_DIR/Engine"
+
 xcrun swiftc \
-  -O \
+  -O -whole-module-optimization \
   -parse-as-library \
   -target "$(uname -m)-apple-macos13.0" \
   -o "${MACOS_DIR}/${APP_NAME}" \
   "${STATUSBAR_DIR}/StatusBarLogic.swift" \
   "${STATUSBAR_DIR}/CodexLBStatusBar.swift" \
-  "${STATUSBAR_DIR}/AppUpdater.swift" \
+  "${STATUSBAR_DIR}/EmbeddedEngine.swift" \
   "${STATUSBAR_DIR}/GlobalHotKey.swift" \
   -framework Cocoa \
   -framework Carbon \
@@ -60,15 +64,15 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>CodexLBStatusBar</string>
+  <string>CodexLBMenu</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>local.codex-lb.statusbar</string>
+  <string>io.github.ne0lines.CodexLBMenu</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Codex LB Status</string>
+  <string>Codex LB Menu</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -86,12 +90,14 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 PLIST
 
 codesign --force --deep --sign - "${APP_DIR}" >/dev/null
+codesign --verify --deep --strict "${APP_DIR}"
+if [[ "${1:-}" == "--app" ]]; then echo "$APP_DIR"; exit 0; fi
 mkdir -p "${DMG_ROOT}"
 cp -R "${APP_DIR}" "${DMG_ROOT}/"
 ln -s /Applications "${DMG_ROOT}/Applications"
 
 hdiutil create \
-  -volname "Codex LB Status v${APP_VERSION}" \
+  -volname "Codex LB Menu v${APP_VERSION}" \
   -srcfolder "${DMG_ROOT}" \
   -ov \
   -format UDZO \

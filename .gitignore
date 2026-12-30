@@ -20,3 +20,13 @@ Package.resolved
 *.tmp
 *.swp
 *~
+
+# Runtime state and credentials must remain outside source control.
+__pycache__/
+*.pyc
+*.db*
+*.sqlite*
+*.key
+.env*
+auth.json
+*.log

@@ -1,11 +1,15 @@
+import CryptoKit
+import AVFoundation
+import UniformTypeIdentifiers
 import Cocoa
+import SQLite3
 import Foundation
 import Security
 import ServiceManagement
 import UserNotifications
 
-private let defaultBaseURL = "http://127.0.0.1:2455"
-private let appDisplayName = "Codex LB Status"
+private let defaultBaseURL = MenuProfile.baseURL
+private let appDisplayName = "Codex LB Menu"
 private let serverVersionMenuItemIdentifier = NSUserInterfaceItemIdentifier("codexLBServerVersion")
 
 private enum SavedLoginRole: String {
@@ -15,8 +19,16 @@ private enum SavedLoginRole: String {
 
 private final class SettingsStore {
     private let defaults = UserDefaults.standard
-    private let baseURLKey = "codexLBBaseURL"
     private let notificationsKey = "codexLBNotificationsEnabled"
+    static var limits: ColorLimits {
+        get {
+            let pair = UserDefaults.standard.array(forKey: "quotaColorLimits") as? [Int]
+            guard let pair, pair.count == 2 else { return ColorLimits() }
+            return ColorLimits(amber: pair[0], green: pair[1])
+        }
+        set { UserDefaults.standard.set([newValue.amber, newValue.green], forKey: "quotaColorLimits") }
+    }
+
     private let colorModeKey = "codexLBStatusBarColorMode"
     private let loginRolesKey = "codexLBLoginRolesByURL"
     private let componentsKey = "codexLBStatusBarComponents"
@@ -25,7 +37,6 @@ private final class SettingsStore {
     private let showSecondaryKey = "codexLBStatusBarShowSecondary"
     private let showUsageKey = "codexLBShowUsageSummary"
     private let usagePeriodKey = "codexLBUsagePeriod"
-    private let autoUpdateKey = "codexLBAutoCheckUpdates"
     private let themeKey = "codexLBTheme"
     private let chartStyleKey = "codexLBUsageChartStyle"
     private let sortKey = "codexLBAccountSort"
@@ -73,28 +84,6 @@ private final class SettingsStore {
     private let skippedVersionKey = "codexLBSkippedAppVersion"
     private let notifiedServerVersionKey = "codexLBNotifiedServerVersion"
     private let includePrereleasesKey = "codexLBIncludePrereleases"
-
-    var autoCheckUpdates: Bool {
-        get { defaults.object(forKey: autoUpdateKey) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: autoUpdateKey) }
-    }
-
-    var skippedAppVersion: String? {
-        get { defaults.string(forKey: skippedVersionKey) }
-        set { defaults.set(newValue, forKey: skippedVersionKey) }
-    }
-
-    /// Latest codex-lb server version we've already notified about, so each release alerts once.
-    var notifiedServerVersion: String? {
-        get { defaults.string(forKey: notifiedServerVersionKey) }
-        set { defaults.set(newValue, forKey: notifiedServerVersionKey) }
-    }
-
-    /// Server update checks may also report codex-lb prereleases (off by default).
-    var includePrereleases: Bool {
-        get { defaults.bool(forKey: includePrereleasesKey) }
-        set { defaults.set(newValue, forKey: includePrereleasesKey) }
-    }
 
     var statusBarComponents: StatusBarComponents {
         get {
@@ -158,19 +147,12 @@ private final class SettingsStore {
         set { defaults.set(newValue.rawValue, forKey: usagePeriodKey) }
     }
 
-    var baseURLString: String {
-        get {
-            defaults.string(forKey: baseURLKey) ?? defaultBaseURL
-        }
-        set {
-            defaults.set(Self.normalizedBaseURL(newValue), forKey: baseURLKey)
-        }
-    }
+    var baseURLString: String { defaultBaseURL }
 
     /// Defaults to warnings-only: plain text unless something needs attention.
     var statusBarColorMode: StatusBarColorMode {
         get {
-            defaults.string(forKey: colorModeKey).flatMap(StatusBarColorMode.init(rawValue:)) ?? .warningsOnly
+            defaults.string(forKey: colorModeKey).flatMap(StatusBarColorMode.init(rawValue:)) ?? .meterOnly
         }
         set {
             defaults.set(newValue.rawValue, forKey: colorModeKey)
@@ -187,10 +169,6 @@ private final class SettingsStore {
         }
     }
 
-    var baseURL: URL {
-        URL(string: baseURLString) ?? URL(string: defaultBaseURL)!
-    }
-
     func loginRole(for baseURL: String) -> SavedLoginRole {
         let roles = defaults.dictionary(forKey: loginRolesKey)
         return SavedLoginRole(rawValue: roles?[baseURL] as? String ?? "") ?? .admin
@@ -202,13 +180,6 @@ private final class SettingsStore {
         defaults.set(roles, forKey: loginRolesKey)
     }
 
-    private static func normalizedBaseURL(_ value: String) -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return defaultBaseURL
-        }
-        return trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    }
 }
 
 private enum DashboardPasswordStore {
@@ -271,7 +242,7 @@ private enum ClientError: LocalizedError {
         case .invalidURL(let url):
             return "Invalid URL: \(url)"
         case .unauthorized:
-            return "Dashboard login required"
+            return "Unlock accounts in Settings"
         case .server(let statusCode, let body):
             if body.isEmpty {
                 return "Server returned HTTP \(statusCode)"
@@ -292,13 +263,116 @@ private struct AuthSession: Decodable {
     let role: String
 }
 
+private struct MainAccount: Codable, Equatable {
+    var digest: String
+    let reserve: Int
+    let buffer: Int
+
+    static func digest(for id: String) -> String {
+        SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 private struct DashboardOverview: Decodable {
     let lastSyncAt: Date?
-    let accounts: [AccountSummary]
+    var accounts: [AccountSummary]
+
+    mutating func markCurrent(_ id: String?) {
+        for index in accounts.indices {
+            accounts[index].isCurrent = accounts[index].accountId == id
+        }
+    }
     // Optional so an older/newer server shape never breaks the account list.
     let summary: OverviewSummary?
     let trends: OverviewTrends?
 }
+
+private enum AccountActivity {
+    static let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex-lb/store.db")
+
+    static func latest(in db: OpaquePointer) -> String? {
+        // Only completed foreground traffic should move the indicator.
+        let sql = """
+            SELECT account_id FROM request_logs
+            WHERE request_kind = 'normal' AND status = 'success'
+              AND deleted_at IS NULL AND account_id IS NOT NULL
+            ORDER BY requested_at DESC, id DESC LIMIT 1
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW, let id = sqlite3_column_text(statement, 0)
+        else { return nil }
+        return String(cString: id)
+    }
+
+    static func load() async -> String? {
+        await Task.detached(priority: .utility) { () -> String? in
+            var connection: OpaquePointer?
+            defer { sqlite3_close(connection) }
+            guard sqlite3_open_v2(path.path, &connection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                  let db = connection else { return nil }
+            sqlite3_busy_timeout(db, 500)
+            return latest(in: db)
+        }.value
+    }
+}
+
+/// Preview reads display fields only. Never copy tokens into the disposable engine.
+private enum PreviewAccounts {
+    static func read(from file: URL) throws -> DashboardOverview {
+        var connection: OpaquePointer?
+        let result = sqlite3_open_v2(file.path, &connection, SQLITE_OPEN_READONLY, nil)
+        defer { sqlite3_close(connection) }
+        guard result == SQLITE_OK, let db = connection, sqlite3_db_readonly(db, "main") == 1 else {
+            throw ClientError.transport("Could not open the local account list read-only.")
+        }
+        sqlite3_busy_timeout(db, 1500)
+        let joins = ["p": ("primary", 300), "w": ("secondary", 10080), "m": ("monthly", 43200)].map { key, window in
+                """
+                LEFT JOIN usage_history \(key) ON \(key).id = (
+                    SELECT id FROM usage_history WHERE account_id = a.id AND "window" = '\(window.0)'
+                    ORDER BY recorded_at DESC, id DESC LIMIT 1
+                ) AND \(key).window_minutes = \(window.1) AND \(key).reset_at > unixepoch()
+                  AND \(key).used_percent BETWEEN 0 AND 100
+                """
+            }.joined(separator: "\n")
+        let sql = """
+            SELECT json_object('accounts', json_group_array(json_object(
+                'accountId', a.id, 'email', a.email, 'alias', a.alias,
+                'displayName', coalesce(nullif(a.alias, ''), a.email),
+                'planType', a.plan_type, 'status', a.status,
+                'usage', json_object(
+                    'primaryRemainingPercent', 100 - p.used_percent,
+                    'secondaryRemainingPercent', 100 - w.used_percent,
+                    'monthlyRemainingPercent', 100 - m.used_percent),
+                'resetAtPrimary', p.reset_at, 'resetAtSecondary', w.reset_at, 'resetAtMonthly', m.reset_at,
+                'windowMinutesPrimary', p.window_minutes, 'windowMinutesSecondary', w.window_minutes,
+                'windowMinutesMonthly', m.window_minutes
+            )))
+            FROM (SELECT id, email, alias, plan_type, status FROM accounts
+                  WHERE delete_requested_at IS NULL ORDER BY created_at) a
+            \(joins)
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW, let bytes = sqlite3_column_text(statement, 0) else {
+            throw ClientError.transport("Could not read the local account list.")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        var snapshot = try decoder.decode(DashboardOverview.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+        snapshot.markCurrent(AccountActivity.latest(in: db))
+        return snapshot
+    }
+
+    static func load() async throws -> DashboardOverview {
+        let path = AccountActivity.path
+        return try await Task.detached(priority: .utility) { try read(from: path) }.value
+    }
+}
+
 
 private struct AccountAliasResponse: Decodable {
     let accountId: String
@@ -312,13 +386,6 @@ private struct AccountLimitWarmupResponse: Decodable {
 
 private struct LogoutResponse: Decodable {
     let status: String?
-}
-
-private struct RuntimeVersion: Decodable {
-    let currentVersion: String
-    let latestVersion: String?
-    let updateAvailable: Bool?
-    let releaseUrl: String?
 }
 
 private struct OverviewSummary: Decodable {
@@ -349,14 +416,30 @@ private struct TrendPoint: Decodable {
 }
 
 private struct AccountSummary: Decodable {
+    var isCurrent: Bool?
+    var presentation: AccountStatusPresentation {
+        accountStatusPresentation(status, isCurrent: isCurrent == true)
+    }
     let accountId: String
     let email: String
     let alias: String?
     let displayName: String
     let planType: String
-    let routingPolicy: String
     let status: String
-    let usage: AccountUsage?
+    var usage: AccountUsage?
+    var withheld: Int { displayHold ?? 0 }
+    private var displayHold: Int?
+
+    func forDisplay(_ main: MainAccount?) -> Self {
+        guard let main, main.digest == MainAccount.digest(for: accountId),
+              (windowMinutesPrimary ?? 300) == 300,
+              let usable = QuotaTotal.usable(usage?.primaryRemainingPercent, withholding: main.reserve + main.buffer)
+        else { return self }
+        var copy = self
+        copy.displayHold = main.reserve + main.buffer
+        copy.usage?.primaryRemainingPercent = usable
+        return copy
+    }
     let resetAtPrimary: Date?
     let resetAtSecondary: Date?
     let resetAtMonthly: Date?
@@ -378,7 +461,7 @@ private struct AccountSummary: Decodable {
 }
 
 private struct AccountUsage: Decodable {
-    let primaryRemainingPercent: Double?
+    var primaryRemainingPercent: Double?
     let secondaryRemainingPercent: Double?
     let monthlyRemainingPercent: Double?
 }
@@ -393,11 +476,6 @@ private struct AccountLimitWarmupStatus: Decodable {
 
 private struct AccountActionResponse: Decodable {
     let status: String
-}
-
-private struct AccountRoutingPolicyUpdateResponse: Decodable {
-    let accountId: String
-    let routingPolicy: String
 }
 
 private struct ResetCreditItem: Decodable {
@@ -458,23 +536,24 @@ private struct OAuthManualCallbackResponse: Decodable {
 private enum AccountMutation {
     case pause
     case reactivate
-    case routingPolicy(String)
     case alias(String?)
     case limitWarmup(Bool)
     case resetCredit
     case reauth
 }
 
+@MainActor
 private final class CodexLBClient {
+    private let engine: EmbeddedEngine
     private let settings: SettingsStore
     private let session: URLSession
     private let decoder: JSONDecoder
     private(set) var serverVersion: String?
 
-    init(settings: SettingsStore) {
+    init(settings: SettingsStore, engine: EmbeddedEngine) {
+        self.engine = engine
         self.settings = settings
-        let configuration = URLSessionConfiguration.default
-        configuration.httpCookieStorage = HTTPCookieStorage.shared
+        let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .always
         configuration.httpShouldSetCookies = true
         configuration.timeoutIntervalForRequest = 10
@@ -486,13 +565,30 @@ private final class CodexLBClient {
         try await request(path: "/api/dashboard-auth/session")
     }
 
-    func fetchOverview() async throws -> DashboardOverview {
-        try await request(path: "/api/dashboard/overview?timeframe=\(settings.usagePeriod.rawValue)")
+    func mainAccount() async throws -> MainAccount {
+        if MenuProfile.preview, let data = UserDefaults.standard.data(forKey: "previewMainPolicy"),
+           let policy = try? JSONDecoder().decode(MainAccount.self, from: data) {
+            return policy
+        }
+        var main: MainAccount = try await request(path: "/api/menu/main-account")
+        if MenuProfile.preview, let saved = UserDefaults.standard.string(forKey: "previewMainDigest") {
+            main.digest = saved
+        }
+        return main
     }
 
-    /// codex-lb's own update check (`/api/runtime/version`). Older servers may not have it.
-    func getRuntimeVersion() async throws -> RuntimeVersion {
-        try await request(path: "/api/runtime/version")
+    func changeMainAccount(_ id: String, reserve: Int, buffer: Int) async throws -> MainAccount {
+        if MenuProfile.preview {
+            let main = MainAccount(digest: MainAccount.digest(for: id), reserve: reserve, buffer: buffer)
+            UserDefaults.standard.set(try JSONEncoder().encode(main), forKey: "previewMainPolicy")
+            return main
+        }
+        let payload = try JSONSerialization.data(withJSONObject: ["accountId": id, "reserve": reserve, "buffer": buffer])
+        return try await request(path: "/api/menu/main-account", method: "PUT", body: payload)
+    }
+
+    func fetchOverview() async throws -> DashboardOverview {
+        try await request(path: "/api/dashboard/overview?timeframe=\(settings.usagePeriod.rawValue)")
     }
 
     func loginPassword(_ password: String) async throws -> AuthSession {
@@ -539,15 +635,6 @@ private final class CodexLBClient {
         let _: AccountActionResponse = try await request(path: "/api/accounts/\(encodedPathComponent(accountId))/reactivate", method: "POST")
     }
 
-    func updateRoutingPolicy(accountId: String, routingPolicy: String) async throws {
-        let payload = try JSONSerialization.data(withJSONObject: ["routingPolicy": routingPolicy], options: [])
-        let _: AccountRoutingPolicyUpdateResponse = try await request(
-            path: "/api/accounts/\(encodedPathComponent(accountId))/routing-policy",
-            method: "PUT",
-            body: payload
-        )
-    }
-
     /// Returns `nil` when the server has no cached reset-credit snapshot for the account yet.
     func getResetCredits(_ accountId: String) async throws -> ResetCreditsSnapshot? {
         try await request(path: "/api/accounts/\(encodedPathComponent(accountId))/rate-limit-reset-credits")
@@ -572,9 +659,10 @@ private final class CodexLBClient {
         )
     }
 
-    /// Starts a targeted re-authentication flow for an existing account. `method` is "browser" or "device".
-    func startOAuth(method: String, accountId: String) async throws -> OAuthStartResponse {
-        let payload = try JSONSerialization.data(withJSONObject: ["forceMethod": method, "accountId": accountId], options: [])
+    func startOAuth(method: String, accountId: String?) async throws -> OAuthStartResponse {
+        var fields = ["forceMethod": method]
+        if let accountId { fields["accountId"] = accountId }
+        let payload = try JSONSerialization.data(withJSONObject: fields)
         return try await request(path: "/api/oauth/start", method: "POST", body: payload)
     }
 
@@ -605,7 +693,14 @@ private final class CodexLBClient {
 
     private func request<T: Decodable>(path: String, method: String = "GET", body: Data? = nil) async throws -> T {
         let url = try endpoint(path)
+        if MenuProfile.preview && method != "GET" {
+            throw ClientError.transport("Read-only preview.")
+        }
+        guard engine.running, let token = engine.access else {
+            throw ClientError.transport("Local engine is offline.")
+        }
         var request = URLRequest(url: url)
+        request.setValue(token, forHTTPHeaderField: "X-Menu-Session")
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
@@ -1044,8 +1139,8 @@ private enum AccountMeterMetrics {
     static func labelWidth(_ text: String) -> CGFloat {
         (text as NSString).size(withAttributes: [.font: labelFont]).width
     }
-    /// Bar thickness, shared by every usage shape so switching shapes never changes the bar size.
-    static let barHeight: CGFloat = 6
+    /// Height for individual account meters.
+    static let barHeight = percentFont.capHeight.rounded(.up)
 
     /// Per-cell widths sized to each percent text, so bars sit close together instead of leaving
     /// a fixed reserve that looks like a wide gap next to short percents.
@@ -1338,7 +1433,6 @@ private final class AccountCardView: NSView {
         mutation: AccountMutation?,
         actionTarget: AnyObject,
         statusAction: Selector,
-        routingAction: Selector,
         resetAction: Selector,
         /// Live reset-credit count probed from the server when the overview reported none.
         resetCreditCountOverride: Int? = nil,
@@ -1373,13 +1467,10 @@ private final class AccountCardView: NSView {
         layer?.borderWidth = 1
         layer?.cornerRadius = VisualStyle.cardRadius
         let controlsBusy = isRefreshing || mutation != nil
-        var routingIsUpdating = false
         var statusIsUpdating = false
         var resetIsUpdating = false
         var reauthPending = false
         switch mutation {
-        case .routingPolicy:
-            routingIsUpdating = true
         case .pause, .reactivate:
             statusIsUpdating = true
         case .alias, .limitWarmup:
@@ -1418,31 +1509,11 @@ private final class AccountCardView: NSView {
         identity.translatesAutoresizingMaskIntoConstraints = false
 
         let terminalStatus = accountNeedsReauthentication(account.status)
-        let routingPresentation = routingBadgePresentation(account.routingPolicy)
-        let routingTone: BadgeView.Tone
-        switch routingPresentation.tone {
-        case .neutral:
-            routingTone = .neutral
-        case .burnFirst:
-            routingTone = .burnFirst
-        case .preserve:
-            routingTone = .preserve
-        }
-        let routing = BadgeView(
-            text: routingIsUpdating ? "Updating..." : routingPresentation.label,
-            tone: routingTone,
-            symbolName: routingIsUpdating ? "arrow.triangle.2.circlepath" : routingPresentation.symbolName,
-            accountId: account.accountId,
-            currentValue: account.routingPolicy,
-            target: actionTarget,
-            action: routingAction,
-            enabled: canWrite && !controlsBusy && !terminalStatus,
-            busy: routingIsUpdating
-        )
-        routing.toolTip = canWrite && !terminalStatus ? "Change to \(routingBadgePresentation(nextRoutingPolicy(after: account.routingPolicy)).label)" : nil
-        let statusPresentation = accountStatusPresentation(account.status)
+        let statusPresentation = account.presentation
         let statusTone: BadgeView.Tone
         switch statusPresentation.tone {
+        case .neutral:
+            statusTone = .neutral
         case .green:
             statusTone = .active
         case .amber:
@@ -1454,7 +1525,7 @@ private final class AccountCardView: NSView {
         let status = BadgeView(
             text: statusIsUpdating ? "Updating..." : reauthPending ? "Signing in..." : statusPresentation.label,
             tone: reauthPending ? .warning : statusTone,
-            dot: !statusBusy && account.status == "active",
+            dot: !statusBusy && statusPresentation.tone == .green,
             symbolName: statusBusy ? "arrow.triangle.2.circlepath" : terminalStatus ? "person.badge.key" : nil,
             accountId: account.accountId,
             currentValue: account.status,
@@ -1477,7 +1548,6 @@ private final class AccountCardView: NSView {
             // The cyber-guard shield reads better ahead of the routing/status buttons.
             topViews.append(shieldView())
         }
-        topViews.append(routing)
         topViews.append(status)
         let topRow = NSStackView(views: topViews)
         topRow.orientation = .horizontal
@@ -1609,7 +1679,6 @@ private final class AccountsPanelView: RoundedPanelView {
         accountMutations: [String: AccountMutation],
         accountActionTarget: AnyObject,
         statusAction: Selector,
-        routingAction: Selector,
         resetAction: Selector,
         sort: AccountSortOrder,
         filter: AccountFilter,
@@ -1633,7 +1702,6 @@ private final class AccountsPanelView: RoundedPanelView {
                 mutation: accountMutations[account.accountId],
                 actionTarget: accountActionTarget,
                 statusAction: statusAction,
-                routingAction: routingAction,
                 resetAction: resetAction,
                 resetCreditCountOverride: liveResetCredits[account.accountId],
                 contextMenuProvider: contextMenuProvider
@@ -2104,7 +2172,7 @@ private func shieldView() -> NSView {
 }
 
 private func quotaColor(_ percent: Double) -> NSColor {
-    switch quotaTone(for: percent) {
+    switch quotaTone(for: percent, limits: SettingsStore.limits) {
     case .green:
         return VisualStyle.green
     case .amber:
@@ -2115,7 +2183,7 @@ private func quotaColor(_ percent: Double) -> NSColor {
 }
 
 private func quotaTrackColor(_ percent: Double) -> NSColor {
-    switch quotaTone(for: percent) {
+    switch quotaTone(for: percent, limits: SettingsStore.limits) {
     case .green:
         return VisualStyle.greenDim
     case .amber:
@@ -2382,17 +2450,6 @@ private final class StatusNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func postServerUpdate(current: String, latest: String) {
-        guard isEnabled else {
-            return
-        }
-        post(
-            id: "server-update-\(latest)",
-            title: "codex-lb v\(latest) is available",
-            body: "This server runs v\(current). Open the menu for the release notes."
-        )
-    }
-
     private func requestAuthorization() async -> Bool {
         guard let center else {
             return false
@@ -2433,16 +2490,201 @@ private final class StatusNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
+private struct SoundLibrary {
+    struct Clip: Codable {
+        let name: String
+        let audio: Data
+
+        func makePlayer() throws -> AVAudioPlayer {
+            let player = try AVAudioPlayer(data: audio)
+            guard player.duration.isFinite, player.duration > 0 else {
+                throw ClientError.transport("The selected file contains no playable audio.")
+            }
+            return player
+        }
+    }
+
+    static let shared = SoundLibrary(directory: FileManager.default.urls(for: .applicationSupportDirectory,
+        in: .userDomainMask)[0].appendingPathComponent("CodexLBMenu/Sounds", isDirectory: true))
+    let directory: URL
+
+    private func url(_ event: ResetEvent) -> URL {
+        directory.appendingPathComponent(event.rawValue + ".plist")
+    }
+
+    func clip(_ event: ResetEvent) throws -> Clip? {
+        guard FileManager.default.fileExists(atPath: url(event).path) else { return nil }
+        return try PropertyListDecoder().decode(Clip.self, from: Data(contentsOf: url(event)))
+    }
+
+    func save(_ file: URL, for event: ResetEvent) throws {
+        let clip = Clip(name: file.lastPathComponent, audio: try Data(contentsOf: file))
+        _ = try clip.makePlayer()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode(clip).write(to: url(event), options: .atomic)
+    }
+
+    func remove(_ event: ResetEvent) throws {
+        if FileManager.default.fileExists(atPath: url(event).path) {
+            try FileManager.default.removeItem(at: url(event))
+        }
+    }
+}
+
+@MainActor
+private final class ResetSounds {
+    private var tracker = ResetTracker()
+    private var current: AVAudioPlayer?
+
+    func clear() {
+        tracker = ResetTracker()
+        current?.stop()
+        current = nil
+    }
+
+    func observe(_ accounts: [AccountSummary]) {
+        let event = tracker.update(accounts.map {
+            QuotaSample(id: $0.accountId, fiveHour: $0.usage?.primaryRemainingPercent,
+                        weekly: $0.usage?.secondaryRemainingPercent)
+        })
+        if let event { try? play(event) }
+    }
+
+    func play(_ event: ResetEvent) throws {
+        guard let clip = try SoundLibrary.shared.clip(event) else { return }
+        let player = try clip.makePlayer()
+        current?.stop()
+        current = player
+        guard player.play() else { throw ClientError.transport("Could not play this audio file.") }
+    }
+}
+
+@MainActor
+private final class SoundOptions: NSView {
+    private let player = ResetSounds()
+    private var rows: [(name: NSTextField, play: NSButton, remove: NSButton)] = []
+
+    init() {
+        super.init(frame: .zero)
+        let heading = NSTextField(labelWithString: "Quota reset sounds")
+        heading.font = .systemFont(ofSize: 17, weight: .semibold)
+        let explanation = NSTextField(wrappingLabelWithString: "Choose an audio file to play when quota returns to 100%. The app keeps a local copy. Remove it to turn that sound off.")
+        let note = NSTextField(wrappingLabelWithString: "If both limits reset for one account, only Weekly plays. If several accounts reset in the same 30-second refresh, only Multiple accounts plays.")
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        for field in [explanation, note] {
+            field.preferredMaxLayoutWidth = 440
+            field.textColor = .secondaryLabelColor
+        }
+        stack.addArrangedSubview(heading)
+        stack.addArrangedSubview(explanation)
+        for (index, event) in ResetEvent.allCases.enumerated() {
+            let title = NSTextField(labelWithString: event.title)
+            title.font = .systemFont(ofSize: 13, weight: .semibold)
+            let name = NSTextField(labelWithString: "")
+            name.lineBreakMode = .byTruncatingMiddle
+            name.font = .systemFont(ofSize: 12)
+            name.textColor = .secondaryLabelColor
+            name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let identity = NSStackView(views: [title, name])
+            identity.orientation = .vertical
+            identity.alignment = .leading
+            identity.spacing = 4
+            let choose = NSButton(title: "Choose File…", target: self, action: #selector(chooseFile(_:)))
+            let play = NSButton(title: "Play", target: self, action: #selector(test(_:)))
+            let remove = NSButton(title: "Remove", target: self, action: #selector(removeFile(_:)))
+            for button in [choose, play, remove] {
+                button.tag = index
+                button.setAccessibilityLabel("\(button.title) · \(event.title)")
+                button.setContentHuggingPriority(.required, for: .horizontal)
+            }
+            let row = NSStackView(views: [identity, NSView(), choose, play, remove])
+            row.spacing = 6
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            let separator = NSBox()
+            separator.boxType = .separator
+            stack.addArrangedSubview(separator)
+            separator.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            rows.append((name, play, remove))
+            refresh(index)
+        }
+        stack.addArrangedSubview(note)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func refresh(_ index: Int) {
+        let row = rows[index]
+        let clip = try? SoundLibrary.shared.clip(ResetEvent.allCases[index])
+        row.name.stringValue = clip?.name ?? "Off"
+        row.name.toolTip = clip?.name
+        row.play.isEnabled = clip != nil
+        row.remove.isEnabled = clip != nil
+    }
+
+    @objc private func chooseFile(_ sender: NSButton) {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a sound for \(ResetEvent.allCases[sender.tag].title)"
+        panel.prompt = "Choose"
+        let index = sender.tag
+        panel.beginSheetModal(for: window) { [weak self] result in
+            guard let self, result == .OK, let url = panel.url else { return }
+            do {
+                try SoundLibrary.shared.save(url, for: ResetEvent.allCases[index])
+                self.player.clear()
+                self.refresh(index)
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.messageText = "Could not import this sound"
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func removeFile(_ sender: NSButton) {
+        player.clear()
+        do {
+            try SoundLibrary.shared.remove(ResetEvent.allCases[sender.tag])
+            refresh(sender.tag)
+        } catch { NSAlert(error: error).runModal() }
+    }
+
+    @objc private func test(_ sender: NSButton) {
+        do { try player.play(ResetEvent.allCases[sender.tag]) }
+        catch { NSAlert(error: error).runModal() }
+    }
+}
+
+
 private enum SettingsChange {
-    case serverURL(String)
+    case selectMain(String, Int, Int)
+    case addAccount(String)
+    case reauthenticate(String)
+    case unlock
+    case retryEngine
     case launchAtLogin
     case notifications(Bool)
     case display
     case menuContent(periodChanged: Bool)
     /// Chart style only repaints: the data is already loaded.
     case chartStyle
-    case checkForUpdates
-    case checkServerVersion
     case appearance
     case hotKey
     case forgetSavedLogin
@@ -2454,15 +2696,30 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
     private let onChange: (SettingsChange) -> Void
     private let window: NSWindow
 
-    private let serverField = NSTextField()
+    private let accountList = NSStackView()
+    private let mainPopup = NSPopUpButton()
+    private let reserveField = NSTextField()
+    private let marginField = NSTextField()
+    private let applyLimits = NSButton(title: "Save", target: nil, action: nil)
+    private var displayedPolicy: MainAccount?
+    private let reserveNote = NSTextField(wrappingLabelWithString: "")
+    private let engineLabel = NSTextField(labelWithString: "")
+    private let addButton = NSButton(title: "Add Account…", target: nil, action: nil)
+    private let unlockButton = NSButton(title: "Unlock…", target: nil, action: nil)
+    private let retryButton = NSButton(title: "Retry", target: nil, action: nil)
+    private var adding = false
     private let launchAtLogin = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
     private let notifications = NSButton(checkboxWithTitle: "Quota and account alerts", target: nil, action: nil)
-    private let autoUpdate = NSButton(checkboxWithTitle: "Check for updates automatically", target: nil, action: nil)
     private let hotKeyToggle = NSButton(checkboxWithTitle: "Open menu with \(GlobalHotKey.displayString)", target: nil, action: nil)
     private let showUsageBar = NSButton(title: "Usage", target: nil, action: nil)
     private let showChart = NSButton(title: "Chart", target: nil, action: nil)
     private let meterPopup = NSPopUpButton()
     private let sortPopup = NSPopUpButton()
+    private let tabs = NSTabView()
+    private let amberSlider = NSSlider()
+    private let greenSlider = NSSlider()
+    private let amberValue = NSTextField(labelWithString: "")
+    private let greenValue = NSTextField(labelWithString: "")
     private let colorPopup = NSPopUpButton()
     private let showPrimary = NSButton(checkboxWithTitle: "5h", target: nil, action: nil)
     private let showSecondary = NSButton(checkboxWithTitle: "Weekly", target: nil, action: nil)
@@ -2474,8 +2731,6 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
     private let versionLabel = NSTextField(labelWithString: "")
     private let themePopup = NSPopUpButton()
     private let brightnessSlider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
-    private let serverVersionLabel = NSTextField(labelWithString: "Not checked yet")
-    private let includePrereleases = NSButton(checkboxWithTitle: "Betas", target: nil, action: nil)
 
     init(settings: SettingsStore, onChange: @escaping (SettingsChange) -> Void) {
         self.settings = settings
@@ -2487,7 +2742,7 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
             defer: false
         )
         super.init()
-        window.title = "Codex LB Status Settings"
+        window.title = "Codex LB Menu Settings"
         window.isReleasedWhenClosed = false
         window.delegate = self
         buildLayout()
@@ -2495,7 +2750,7 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
     }
 
     func show(appVersion: String) {
-        versionLabel.stringValue = "Codex LB Status v\(appVersion)"
+        versionLabel.stringValue = "Codex LB Menu v\(appVersion)"
         reload()
         NSApp.activate(ignoringOtherApps: true)
         if !window.isVisible {
@@ -2506,7 +2761,6 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
 
     /// Syncs every control with the stored settings (also used after external changes).
     func reload() {
-        serverField.stringValue = settings.baseURLString
         switch SMAppService.mainApp.status {
         case .enabled:
             launchAtLogin.state = .on
@@ -2518,8 +2772,8 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
             launchAtLogin.state = .off
             launchAtLogin.toolTip = nil
         }
+        for button in [launchAtLogin, notifications, hotKeyToggle] { button.isEnabled = !MenuProfile.preview }
         notifications.state = settings.notificationsEnabled ? .on : .off
-        autoUpdate.state = settings.autoCheckUpdates ? .on : .off
         hotKeyToggle.state = settings.globalHotKeyEnabled ? .on : .off
         let components = settings.statusBarComponents
         showUsageBar.state = components.usage ? .on : .off
@@ -2528,6 +2782,7 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         meterPopup.isEnabled = components.usage
         sortPopup.selectItem(at: AccountMeterSort.allCases.firstIndex(of: settings.accountsSort) ?? 0)
         sortPopup.isEnabled = components.usage
+        showLimits(SettingsStore.limits)
         colorPopup.selectItem(at: StatusBarColorMode.allCases.firstIndex(of: settings.statusBarColorMode) ?? 0)
         let items = settings.statusBarItems
         showPrimary.state = items.primary ? .on : .off
@@ -2538,35 +2793,23 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         chartPopup.selectItem(at: UsageChartStyle.allCases.firstIndex(of: settings.usageChartStyle) ?? 0)
         // The chart style drives both the menu chart and the status-bar sparkline.
         chartPopup.isEnabled = settings.showUsageSummary || components.chart
-        let hasSaved = DashboardPasswordStore.hasAny(for: settings.baseURLString)
+        let hasSaved = !MenuProfile.preview && DashboardPasswordStore.hasAny(for: settings.baseURLString)
         savedLoginLabel.stringValue = hasSaved
-            ? "A password for this server is saved in Keychain."
-            : "No password saved for this server."
+            ? "A password for the local engine is saved in Keychain."
+            : "No password saved for the local engine."
+        if MenuProfile.preview {
+            savedLoginLabel.stringValue = "Account details and quotas refresh every 30 seconds."
+            forgetButton.isHidden = true
+        }
         forgetButton.isEnabled = hasSaved
         themePopup.selectItem(at: AppTheme.allCases.firstIndex(of: settings.theme) ?? 0)
         brightnessSlider.doubleValue = settings.brightness
-        includePrereleases.state = settings.includePrereleases ? .on : .off
-    }
-
-    func setServerStatus(_ text: String, toolTip: String? = nil) {
-        serverVersionLabel.stringValue = text
-        serverVersionLabel.toolTip = toolTip
     }
 
     private func buildLayout() {
-        serverField.placeholderString = "http://127.0.0.1:2455"
-        serverField.delegate = self
-        serverField.target = self
-        serverField.action = #selector(serverURLCommitted)
-        serverField.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        let applyServer = NSButton(title: "Apply", target: self, action: #selector(serverURLCommitted))
-        let serverRow = NSStackView(views: [serverField, applyServer])
-        serverRow.spacing = 8
-
         for (button, selector) in [
             (launchAtLogin, #selector(launchAtLoginChanged)),
             (notifications, #selector(notificationsChanged)),
-            (autoUpdate, #selector(autoUpdateChanged)),
             (hotKeyToggle, #selector(hotKeyChanged)),
             (showPrimary, #selector(displayChanged)),
             (showSecondary, #selector(displayChanged)),
@@ -2621,26 +2864,10 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         resetBrightness.controlSize = .small
         let brightnessRow = NSStackView(views: [dim, brightnessSlider, bright, resetBrightness])
         brightnessRow.spacing = 6
-        serverVersionLabel.textColor = .secondaryLabelColor
-        // The status text carries versions and a timestamp, so let it truncate instead of widening
-        // the window when a long prerelease tag shows up.
-        serverVersionLabel.lineBreakMode = .byTruncatingTail
-        serverVersionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        serverVersionLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
-        let checkServer = NSButton(title: "Check", target: self, action: #selector(checkServerVersion))
-        includePrereleases.toolTip = "Also report prerelease builds of the codex-lb server, not just stable releases"
-        includePrereleases.target = self
-        includePrereleases.action = #selector(prereleasesChanged)
-        let serverVersionRow = NSStackView(views: [serverVersionLabel, includePrereleases, checkServer])
-        serverVersionRow.spacing = 10
-
         let styleRow = NSStackView(views: [showUsageBar, showChart])
         styleRow.spacing = 8
         let showRow = NSStackView(views: [showPrimary, showSecondary])
         showRow.spacing = 14
-        let checkNow = NSButton(title: "Check Now", target: self, action: #selector(checkNow))
-        let updateRow = NSStackView(views: [autoUpdate, checkNow])
-        updateRow.spacing = 12
         forgetButton.target = self
         forgetButton.action = #selector(forgetLogin)
         savedLoginLabel.textColor = .secondaryLabelColor
@@ -2664,29 +2891,21 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
 
         let rows: [[NSView]] = [
             [header("General"), NSGridCell.emptyContentView],
-            [NSTextField(labelWithString: "Server URL:"), serverRow],
             [NSGridCell.emptyContentView, launchAtLogin],
             [NSTextField(labelWithString: "Shortcut:"), hotKeyToggle],
             [NSTextField(labelWithString: "Notifications:"), notifications],
-            [NSTextField(labelWithString: "Updates:"), updateRow],
-            [NSTextField(labelWithString: "codex-lb server:"), serverVersionRow],
             [header("Appearance"), NSGridCell.emptyContentView],
             [NSTextField(labelWithString: "Theme:"), themePopup],
             [NSTextField(labelWithString: "Brightness:"), brightnessRow],
             [header("Status Bar"), NSGridCell.emptyContentView],
             [NSTextField(labelWithString: "Style:"), styleRow],
             [NSTextField(labelWithString: "Usage:"), meterPopup],
-            [NSTextField(labelWithString: "Colors:"), colorPopup],
-            [NSGridCell.emptyContentView, caption("Warnings Only colors just the ! and quota below 30%; Usage Only colors only the usage bar.")],
             [NSTextField(labelWithString: "Windows:"), showRow],
             [NSTextField(labelWithString: "Chart:"), chartPopup],
             [NSTextField(labelWithString: "Sort:"), sortPopup],
             [header("Menu"), NSGridCell.emptyContentView],
             [NSGridCell.emptyContentView, showUsage],
             [NSTextField(labelWithString: "Usage period:"), periodPopup],
-            [header("Login"), NSGridCell.emptyContentView],
-            [NSGridCell.emptyContentView, savedLoginLabel],
-            [NSGridCell.emptyContentView, forgetButton],
         ]
         let grid = NSGridView(views: rows)
         grid.translatesAutoresizingMaskIntoConstraints = false
@@ -2715,13 +2934,312 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
             versionLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
             versionLabel.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
         ])
-        window.contentView = content
+        tabs.tabViewType = .topTabsBezelBorder
+        let accountsTab = NSTabViewItem(identifier: "accounts")
+        accountsTab.label = "Accounts"
+        accountsTab.view = accountsPage()
+        let generalTab = NSTabViewItem(identifier: "general")
+        generalTab.label = "General"
+        generalTab.view = content
+        tabs.addTabViewItem(accountsTab)
+        tabs.addTabViewItem(generalTab)
+        let soundsTab = NSTabViewItem(identifier: "sounds")
+        soundsTab.label = "Sounds"
+        soundsTab.view = SoundOptions()
+        tabs.addTabViewItem(soundsTab)
+        let colors = NSTabViewItem(identifier: "colors")
+        colors.label = "Colors"
+        let title = header("Quota colors")
+        for (slider, name) in [(amberSlider, "Amber from"), (greenSlider, "Green from")] {
+            slider.minValue = 0
+            slider.maxValue = 100
+            slider.target = self
+            slider.action = #selector(limitsChanged(_:))
+            slider.setAccessibilityLabel(name)
+            slider.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        }
+        let controls = NSGridView(views: [
+            [NSTextField(labelWithString: "Menu bar"), colorPopup, NSGridCell.emptyContentView],
+            [NSTextField(labelWithString: "Amber from"), amberSlider, amberValue],
+            [NSTextField(labelWithString: "Green from"), greenSlider, greenValue],
+        ])
+        controls.rowSpacing = 16
+        controls.columnSpacing = 12
+        controls.rowAlignment = .firstBaseline
+        let stack = NSStackView(views: [title, controls,
+            caption("Below the amber threshold, bars turn red. Choose Usage Only or Full Color to see all three colors in the menu bar."),
+            caption("Combined bars use the percentage of usable capacity remaining. The 5h total excludes the main account’s reserve and safety margin.")])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 18
+        let page = NSView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        page.addSubview(stack)
+        stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 24).isActive = true
+        stack.topAnchor.constraint(equalTo: page.topAnchor, constant: 20).isActive = true
+        colors.view = page
+        tabs.addTabViewItem(colors)
+
+        window.contentView = tabs
+        window.setContentSize(NSSize(width: max(540, grid.fittingSize.width + 84),
+                                     height: max(520, grid.fittingSize.height + 130)))
     }
 
-    @objc private func serverURLCommitted() {
-        onChange(.serverURL(serverField.stringValue))
-        reload()
+    private func showLimits(_ limits: ColorLimits) {
+        amberSlider.integerValue = limits.amber
+        greenSlider.integerValue = limits.green
+        amberValue.stringValue = "\(limits.amber)%"
+        greenValue.stringValue = "\(limits.green)%"
     }
+
+    @objc private func limitsChanged(_ sender: NSSlider) {
+        let green = Int(greenSlider.doubleValue.rounded())
+        let amber = Int(amberSlider.doubleValue.rounded())
+        let limits = ColorLimits(amber: sender === amberSlider ? min(amber, green - 1) : amber, green: green)
+        showLimits(limits)
+        SettingsStore.limits = limits
+        onChange(.display)
+    }
+
+    private func accountsPage() -> NSView {
+        let page = NSView()
+        let heading = NSTextField(labelWithString: "ChatGPT accounts")
+        heading.font = .systemFont(ofSize: 17, weight: .semibold)
+        addButton.target = self
+        addButton.action = #selector(addAccount)
+        unlockButton.target = self
+        unlockButton.action = #selector(unlock)
+        retryButton.target = self
+        retryButton.action = #selector(retry)
+        let header = NSStackView(views: [heading, NSView(), retryButton, unlockButton, addButton])
+        engineLabel.textColor = .secondaryLabelColor
+        engineLabel.font = .systemFont(ofSize: 12)
+        engineLabel.lineBreakMode = .byTruncatingTail
+        engineLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .bezelBorder
+        let document = FlippedView()
+        scroll.documentView = document
+        accountList.orientation = .vertical
+        accountList.alignment = .leading
+        accountList.spacing = 0
+        document.addSubview(accountList)
+        document.translatesAutoresizingMaskIntoConstraints = false
+        accountList.translatesAutoresizingMaskIntoConstraints = false
+        let footer = NSStackView(views: [savedLoginLabel, NSView(), forgetButton])
+        savedLoginLabel.font = .systemFont(ofSize: 11)
+        forgetButton.controlSize = .small
+        mainPopup.target = self
+        mainPopup.action = #selector(updateLimitNote)
+        mainPopup.setAccessibilityLabel("Main account")
+        mainPopup.widthAnchor.constraint(equalToConstant: 250).isActive = true
+        let mainTitle = NSTextField(labelWithString: "Main account")
+        mainTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        let mainRow = NSStackView(views: [mainTitle, NSView(), mainPopup])
+        for (field, label) in [(reserveField, "5h reserve"), (marginField, "Safety margin")] {
+            field.delegate = self
+            field.alignment = .right
+            field.widthAnchor.constraint(equalToConstant: 42).isActive = true
+            field.setAccessibilityLabel(label)
+            field.target = self
+            field.action = #selector(saveLimits)
+        }
+        applyLimits.target = self
+        applyLimits.action = #selector(saveLimits)
+        let limitRow = NSStackView(views: [
+            NSTextField(labelWithString: "5h reserve"), reserveField, NSTextField(labelWithString: "%"),
+            NSView(), NSTextField(labelWithString: "Safety margin"), marginField, NSTextField(labelWithString: "%"),
+            NSView(), applyLimits
+        ])
+        limitRow.spacing = 6
+        reserveNote.textColor = .secondaryLabelColor
+        reserveNote.font = .systemFont(ofSize: 12)
+        reserveNote.preferredMaxLayoutWidth = 460
+        for view in [header, engineLabel, mainRow, limitRow, reserveNote, scroll, footer] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            page.addSubview(view)
+            view.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 20).isActive = true
+            view.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -20).isActive = true
+        }
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: page.topAnchor, constant: 20),
+            engineLabel.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 5),
+            mainRow.topAnchor.constraint(equalTo: engineLabel.bottomAnchor, constant: 18),
+            limitRow.topAnchor.constraint(equalTo: mainRow.bottomAnchor, constant: 12),
+            reserveNote.topAnchor.constraint(equalTo: limitRow.bottomAnchor, constant: 8),
+            scroll.topAnchor.constraint(equalTo: reserveNote.bottomAnchor, constant: 14),
+            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -14),
+            footer.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -18),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            accountList.topAnchor.constraint(equalTo: document.topAnchor),
+            accountList.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            accountList.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            accountList.bottomAnchor.constraint(equalTo: document.bottomAnchor)
+        ])
+        return page
+    }
+
+    func updateAccounts(_ accounts: [AccountSummary], running: Bool, ready: Bool,
+                        error: String?, pending: Set<String>, adding: Bool,
+                        main: MainAccount?, saving: Bool) {
+        let sorted = accounts.sorted(by: accountSort)
+        let keepEdits = displayedPolicy == main && main != nil
+        let draftID = keepEdits ? mainPopup.selectedItem?.representedObject as? String : nil
+        if !keepEdits {
+            reserveField.stringValue = main.map { String($0.reserve) } ?? ""
+            marginField.stringValue = main.map { String($0.buffer) } ?? ""
+        }
+        displayedPolicy = main
+        mainPopup.removeAllItems()
+        var selected: NSMenuItem?
+        for account in sorted {
+            let item = NSMenuItem(title: accountTitle(account), action: nil, keyEquivalent: "")
+            item.representedObject = account.accountId
+            item.toolTip = account.email
+            if sorted.contains(where: { $0.accountId != account.accountId && accountTitle($0) == item.title }) {
+                item.title += " · \(account.email)"
+            }
+            mainPopup.menu?.addItem(item)
+            if main?.digest == MainAccount.digest(for: account.accountId) { selected = item }
+        }
+        if let draftID, let draft = mainPopup.itemArray.first(where: { $0.representedObject as? String == draftID }) {
+            mainPopup.select(draft)
+        } else if let selected {
+            mainPopup.select(selected)
+        } else {
+            mainPopup.insertItem(withTitle: accounts.isEmpty ? "—" : "Choose account…", at: 0)
+            mainPopup.selectItem(at: 0)
+            mainPopup.item(at: 0)?.isEnabled = false
+        }
+        mainPopup.isEnabled = ready && running && error == nil && !saving && main != nil && !accounts.isEmpty
+        reserveField.isEnabled = mainPopup.isEnabled
+        marginField.isEnabled = mainPopup.isEnabled
+        updateLimitNote()
+        self.adding = adding
+        let online = !MenuProfile.preview && running && error == nil && ready
+        let source = MenuProfile.preview ? "Preview · Read-only accounts" : "Local engine"
+        engineLabel.stringValue = error ?? (running ? "\(source) · \(MenuProfile.baseURL)" : "Starting local engine…")
+        engineLabel.toolTip = engineLabel.stringValue
+        retryButton.isHidden = running || error == nil
+        unlockButton.isHidden = MenuProfile.preview || !running || ready
+        addButton.isHidden = !MenuProfile.preview && !online
+        addButton.isEnabled = online
+        addButton.toolTip = MenuProfile.preview ? "Sign-in is disabled in read-only preview." : nil
+        addButton.title = adding ? "Resume Sign-in…" : "Add Account…"
+        for row in accountList.arrangedSubviews { row.removeFromSuperview() }
+        func append(_ view: NSView) {
+            accountList.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: accountList.widthAnchor).isActive = true
+        }
+        if accounts.isEmpty {
+            let empty = NSTextField(labelWithString: MenuProfile.preview ? (ready ? "No local accounts found." : "Loading local accounts…") : online ? "Add an account to start using Codex." :
+                                    (running ? "Unlock the local account list to continue." : "Waiting for the local engine."))
+            empty.textColor = .secondaryLabelColor
+            empty.alignment = .center
+            let row = NSStackView(views: [empty])
+            row.distribution = .fill
+            row.heightAnchor.constraint(equalToConstant: 80).isActive = true
+            append(row)
+        }
+        for account in sorted {
+            let isMain = selected?.representedObject as? String == account.accountId
+            let name = NSTextField(labelWithString: accountTitle(account) + (isMain ? "  ★" : ""))
+            if isMain { name.setAccessibilityLabel(accountTitle(account) + ", main account") }
+            name.font = .systemFont(ofSize: 13, weight: .semibold)
+            let detail = NSTextField(labelWithString: "\(account.email)  ·  \(account.planType.capitalized)")
+            detail.textColor = .secondaryLabelColor
+            detail.font = .systemFont(ofSize: 11)
+            for label in [name, detail] {
+                label.lineBreakMode = .byTruncatingMiddle
+                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                label.toolTip = label.stringValue
+            }
+            let identity = NSStackView(views: [name, detail])
+            identity.orientation = .vertical
+            identity.alignment = .leading
+            identity.spacing = 3
+            let state = NSTextField(labelWithString: account.presentation.label)
+            state.font = .systemFont(ofSize: 11, weight: .medium)
+            state.textColor = account.presentation.tone == .green ? .systemGreen : .secondaryLabelColor
+            let button = NSButton(title: pending.contains(account.accountId) ? "Resume…" : "Sign In Again…",
+                                  target: self, action: #selector(reconnect(_:)))
+            button.controlSize = .small
+            button.identifier = NSUserInterfaceItemIdentifier(account.accountId)
+            button.isEnabled = online
+            let row = NSStackView(views: [identity, NSView(), state, button])
+            row.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+            row.spacing = 12
+            append(row)
+            let rule = NSBox()
+            rule.boxType = .separator
+            append(rule)
+        }
+    }
+
+    func setMainBusy() {
+        mainPopup.isEnabled = false
+        reserveField.isEnabled = false
+        marginField.isEnabled = false
+        applyLimits.isEnabled = false
+    }
+
+    private var draftLimits: (Int, Int)? {
+        guard let reserve = Int(reserveField.stringValue), (0...99).contains(reserve),
+              let margin = Int(marginField.stringValue), (0...99).contains(margin),
+              reserve + margin < 100 else { return nil }
+        return (reserve, margin)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        updateLimitNote()
+    }
+
+    @objc private func updateLimitNote() {
+        applyLimits.isEnabled = false
+        reserveNote.textColor = .secondaryLabelColor
+        guard let policy = displayedPolicy else { reserveNote.stringValue = ""; return }
+        guard let (reserve, margin) = draftLimits else {
+            reserveNote.textColor = .systemRed
+            reserveNote.stringValue = "Enter whole percentages from 0 to 99 with a total below 100%."
+            return
+        }
+        reserveNote.stringValue = "Stop new requests on the main account at \(reserve + margin)% of 5h quota remaining." +
+            (MenuProfile.preview ? "\nPreview settings are saved separately. Live routing stays unchanged." : "")
+        guard let id = mainPopup.selectedItem?.representedObject as? String else { return }
+        applyLimits.isEnabled = mainPopup.isEnabled && (policy.digest != MainAccount.digest(for: id)
+            || policy.reserve != reserve || policy.buffer != margin)
+    }
+
+    @objc private func saveLimits() {
+        guard applyLimits.isEnabled, let (reserve, margin) = draftLimits,
+              let id = mainPopup.selectedItem?.representedObject as? String else { return }
+        onChange(.selectMain(id, reserve, margin))
+    }
+
+    @objc private func addAccount() {
+        if adding { onChange(.addAccount("browser")); return }
+        let alert = NSAlert()
+        alert.messageText = "Add a ChatGPT account"
+        alert.informativeText = "Sign in with your browser on this Mac, or use a device code in another browser."
+        alert.addButton(withTitle: "Browser Sign-in")
+        alert.addButton(withTitle: "Device Code")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: onChange(.addAccount("browser"))
+        case .alertSecondButtonReturn: onChange(.addAccount("device"))
+        default: break
+        }
+    }
+
+    @objc private func reconnect(_ sender: NSButton) {
+        if let id = sender.identifier?.rawValue { onChange(.reauthenticate(id)) }
+    }
+
+    @objc private func unlock() { onChange(.unlock) }
+    @objc private func retry() { onChange(.retryEngine) }
+
 
     @objc private func launchAtLoginChanged() {
         onChange(.launchAtLogin)
@@ -2731,25 +3249,15 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         onChange(.notifications(notifications.state == .on))
     }
 
-    @objc private func autoUpdateChanged() {
-        settings.autoCheckUpdates = autoUpdate.state == .on
-    }
-
     @objc private func hotKeyChanged() {
         settings.globalHotKeyEnabled = hotKeyToggle.state == .on
         onChange(.hotKey)
     }
 
-    @objc private func checkNow() {
-        onChange(.checkForUpdates)
-    }
-
     private func meterStyleTooltip(_ style: MeterStyle) -> String {
         switch style {
         case .combined:
-            return "One rounded bar per shown window (5h, Weekly), stacked"
-        case .combinedPercent:
-            return "The same stacked bars with the first window's percent beside them"
+            return "Remaining 5h and weekly quota across all connected accounts"
         case .accounts:
             return "One bar per account with the percent, in account order"
         case .accountsLabeled:
@@ -2809,16 +3317,6 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate, NSText
         appearanceChanged()
     }
 
-    @objc private func checkServerVersion() {
-        serverVersionLabel.stringValue = "Checking..."
-        onChange(.checkServerVersion)
-    }
-
-    @objc private func prereleasesChanged() {
-        settings.includePrereleases = includePrereleases.state == .on
-        // Re-check right away so the label shows what the new setting reports.
-        onChange(.checkServerVersion)
-    }
 }
 
 @MainActor
@@ -2853,7 +3351,10 @@ private final class ReauthFlow {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = SettingsStore()
-    private lazy var client = CodexLBClient(settings: settings)
+    private let engine = EmbeddedEngine()
+    private let resetSounds = ResetSounds()
+    private lazy var client = CodexLBClient(settings: settings, engine: engine)
+    private let newAccount = UUID().uuidString
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var overview: DashboardOverview?
     private var authSession: AuthSession?
@@ -2862,6 +3363,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var isMenuOpen = false
     private var lastRefreshedAt: Date?
     private var refreshTimer: Timer?
+    private var countdownTimer: Timer?
     private var accountMutations: [String: AccountMutation] = [:]
     private var reauthFlows: [String: ReauthFlow] = [:]
     /// Set while a re-auth instruction alert is modal, so a finished flow can dismiss it.
@@ -2871,8 +3373,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     /// doesn't hit the server's login rate limiter on every refresh.
     private var autoLoginAttemptedForURL: String?
     private var savedLoginError: String?
-    /// Bumped whenever the client is replaced (server URL change): a refresh that started against the
-    /// old server must not write its results into state that now belongs to the new one.
+    /// Discard in-flight results if the local service exits.
     private var refreshGeneration = 0
     /// Live reset-credit counts for accounts whose overview summary reported none: that summary comes
     /// from a replica-local snapshot that can be empty while credits exist (codex-lb#2693).
@@ -2883,14 +3384,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     /// credits the server could not redeem, so the probe stays off until the server's own summary
     /// reports credits for the account again.
     private var accountsWithoutConsumableCredits: Set<String> = []
-    private let updater = AppUpdater()
     private var appearanceObservation: NSKeyValueObservation?
-    private var availableUpdate: AppUpdater.Update?
-    private var updateCheckTimer: Timer?
-    private var isInstallingUpdate = false
-    private var serverRuntime: RuntimeVersion?
-    private var serverUpdateVersion: String?
-    private var serverReleaseURL: URL?
     /// Set when a refresh fails while older data is still shown.
     private var offlineSince: Date?
     private var hotKey: GlobalHotKey?
@@ -2902,8 +3396,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var statusBarCellWidths: [CGFloat] = []
     /// Width of the meter portion of the status image (the graph, if shown, sits to its right).
     private var statusBarMeterWidth: CGFloat = 0
-    private var lastServerVersionCheck: Date?
     private var settingsWindow: SettingsWindowController?
+    private var mainAccount: MainAccount?
+    private var savingMain = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -2911,7 +3406,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         notifier.onActivate = { [weak self] in
             self?.statusItem.button?.performClick(nil)
         }
-        notifier.configure()
+        if !MenuProfile.preview { notifier.configure() }
         installEditMenu()
         // Left-clicking the item opens the menu with the account details, like the rest of it;
         // right-clicking one of the accounts meter's bars opens that account's action menu (the same
@@ -2940,32 +3435,52 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
         rebuildMenu()
-        // First check shortly after launch, then daily.
-        updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 24 * 3_600, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                await self?.checkForUpdates(userInitiated: false)
+        engine.onChange = { [weak self] failure in
+            guard let self else { return }
+            self.refreshGeneration += 1
+            self.mainAccount = nil
+            self.latestError = failure
+            if failure != nil {
+                self.cancelAllReauthFlows()
+                self.resetSounds.clear()
+                self.overview = nil
+                self.authSession = nil
+                self.setStatusTitle("Offline")
+                self.rebuildMenu()
+            } else {
+                self.autoLoginAttemptedForURL = nil
+                Task { await self.refreshWhenIdle(menuWasOpen: false) }
             }
         }
-        Task {
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
-            await checkForUpdates(userInitiated: false)
-        }
+        engine.start()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 await self?.refresh()
             }
         }
-        Task {
-            await refresh()
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        countdownTimer?.invalidate()
         refreshTimer?.invalidate()
-        updateCheckTimer?.invalidate()
+        engine.stop()
+    }
+
+    private func refreshActivity() {
+        guard overview != nil else { return }
+        let generation = refreshGeneration
+        let previous = lastRefreshedAt
+        Task {
+            let id = await AccountActivity.load()
+            guard generation == refreshGeneration, previous == lastRefreshedAt,
+                  overview?.accounts.contains(where: { ($0.isCurrent == true) != ($0.accountId == id) }) == true else { return }
+            overview?.markCurrent(id)
+            rebuildMenu(updateVisiblePanel: isMenuOpen)
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        refreshActivity()
         isMenuOpen = true
         // Right-clicking an account card opens its actions. Menu tracking swallows rightMouseDown,
         // so find the card under the pointer from a local event monitor instead.
@@ -2994,7 +3509,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func refresh(menuWasOpen: Bool? = nil) async {
-        guard !isRefreshing else {
+        guard engine.running, !isRefreshing else {
             return
         }
         let wasMenuOpen = menuWasOpen ?? isMenuOpen
@@ -3011,6 +3526,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         do {
+            if MenuProfile.preview {
+                let snapshot = try await PreviewAccounts.load()
+                if mainAccount == nil { mainAccount = try await client.mainAccount() }
+                guard generation == refreshGeneration else { return }
+                resetSounds.observe(snapshot.accounts)
+                overview = snapshot
+                lastRefreshedAt = Date()
+                latestError = nil
+                offlineSince = nil
+                updateStatusTitle()
+                return
+            }
             do {
                 authSession = try await client.getSession()
             } catch ClientError.unauthorized {
@@ -3029,12 +3556,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             } else if autoLoginAttemptedForURL != settings.baseURLString {
                 await restoreSavedLogin()
             }
-            let fetched = try await client.fetchOverview()
-            // The server was switched while this request was in flight: the data belongs to the old
-            // one, so it must not replace what the new one shows (or feed its notifications).
+            var fetched = try await client.fetchOverview()
+            fetched.markCurrent(await AccountActivity.load())
+            if mainAccount == nil && authSession?.role == "admin" {
+                mainAccount = try await client.mainAccount()
+            }
+            // A restarted engine may have invalidated this refresh.
             guard generation == refreshGeneration else {
                 return
             }
+            resetSounds.observe(fetched.accounts)
             overview = fetched
             lastRefreshedAt = Date()
             latestError = nil
@@ -3047,13 +3578,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 fetched.accounts.filter { ($0.availableResetCredits ?? 0) > 0 }.map(\.accountId)
             )
             Task { await probeLiveResetCredits(accounts: fetched.accounts) }
-            await checkServerVersionIfDue()
         } catch ClientError.unauthorized {
+            resetSounds.clear()
+            mainAccount = nil
             overview = nil
-            latestError = "Dashboard login required"
+            latestError = "Unlock accounts in Settings"
             setStatusTitle("Login")
             if let savedLoginError {
-                latestError = "Dashboard login required (saved login failed: \(savedLoginError))"
+                latestError = "Unlock accounts in Settings (saved login failed: \(savedLoginError))"
                 self.savedLoginError = nil
             }
         } catch {
@@ -3068,8 +3600,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    /// Signs in with the last role used for this server (Keychain password, or passwordless guest).
-    /// Failures are swallowed: the overview fetch that follows reports "Dashboard login required".
+    /// Signs in with the last role used for the local engine (Keychain password, or passwordless guest).
+    /// Failures are swallowed: the overview fetch that follows reports "Unlock accounts in Settings".
     private func restoreSavedLogin() async {
         let baseURL = settings.baseURLString
         do {
@@ -3083,7 +3615,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 if session.totpRequiredOnLogin {
                     guard let code = promptText(
                         title: "TOTP required",
-                        message: "Enter the dashboard TOTP code to restore the saved admin login.",
+                        message: "Enter the local TOTP code to restore the saved admin login.",
                         defaultValue: "",
                         secure: false
                     ), !code.isEmpty else {
@@ -3118,6 +3650,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func setStatusTitle(_ text: String) {
+        countdownTimer?.invalidate()
         statusItem.button?.appearsDisabled = false
         statusItem.button?.image = nil
         statusItem.button?.imagePosition = .noImage
@@ -3126,6 +3659,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func updateStatusTitle() {
+        countdownTimer?.invalidate()
         guard let overview else {
             statusBarAccountIDs = []
             statusBarCellWidths = []
@@ -3134,7 +3668,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             return
         }
 
-        let summary = QuotaSummary(accounts: overview.accounts)
+        let displayed = overview.accounts.map { $0.forDisplay(mainAccount) }
+        let summary = QuotaSummary(accounts: displayed)
         let components = settings.statusBarComponents
         let items = settings.statusBarItems
         let colorMode = settings.statusBarColorMode
@@ -3144,7 +3679,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             secondary: summary.secondary,
             monthly: summary.monthly,
             activeCount: summary.activeCount,
-            totalCount: overview.accounts.count,
+            totalCount: displayed.count,
             attentionCount: summary.attentionCount,
             items: items,
             components: components
@@ -3166,6 +3701,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             title.append(NSAttributedString(string: segment.text, attributes: attributes))
         }
 
+        let fiveHours = QuotaTotal(displayed.map { $0.usage?.primaryRemainingPercent }, withheldCapacity: displayed.reduce(0) { $0 + $1.withheld })
+        let week = QuotaTotal(displayed.map { $0.usage?.secondaryRemainingPercent })
+        var countdown: FiveHourCountdown?
+        if components.usage && items.primary && meterStyle == .combined && offlineSince == nil {
+            let readings = displayed.filter {
+                isCountedForQuota(status: $0.status) && ($0.windowMinutesPrimary ?? 300) == 300
+            }.map { ($0.usage?.primaryRemainingPercent, $0.usage?.primaryRemainingPercent == Double(100 - $0.withheld) ? nil : $0.resetAtPrimary) }
+            countdown = FiveHourCountdown(readings)
+            if let countdown {
+                // Tick on the reset's minute boundary, independently of the 30-second data poll.
+                let timer = Timer(fire: countdown.nextChange, interval: 0, repeats: false) { [weak self] _ in
+                    Task { @MainActor in self?.updateStatusTitle() }
+                }
+                countdownTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+        var totals: [QuotaTotal] = []
         var meterValues: [Double?] = []
         var accountLabels: [String?] = []
         var meterWindows: [[Double?]] = []
@@ -3173,22 +3726,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if components.usage {
             if meterStyle == .accounts || meterStyle == .accountsLabeled {
                 // One bar per counted account, worst first (see `statusBarAccountMeter`).
-                let keys = overview.accounts.map { account in
-                    // Windows the cell draws, 5h first. The tightest one drives the percent and the
+                let keys = displayed.map { account in
+                    // Windows the cell draws, Weekly first. The tightest one drives the percent and the
                     // color, so an account with a full 5h window but an exhausted weekly reads 0%.
                     var windows: [Double?] = []
-                    if items.primary, let primary = account.usage?.primaryRemainingPercent {
-                        windows.append(primary)
-                    }
                     if items.secondary, let secondary = account.usage?.secondaryRemainingPercent {
                         windows.append(secondary)
+                    }
+                    if items.primary, let primary = account.usage?.primaryRemainingPercent {
+                        windows.append(primary)
                     }
                     if windows.isEmpty {
                         // Nothing for the enabled windows: fall back to whatever the account reports
                         // so the cell still says something (at most two halves to draw).
                         windows = Array(
-                            [account.usage?.primaryRemainingPercent,
-                             account.usage?.secondaryRemainingPercent,
+                            [account.usage?.secondaryRemainingPercent,
+                             account.usage?.primaryRemainingPercent,
                              account.usage?.monthlyRemainingPercent].compactMap { $0 }.prefix(2)
                         )
                     }
@@ -3216,14 +3769,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 statusBarAccountIDs = []
                 statusBarCellWidths = []
                 statusBarMeterWidth = 0
-                if items.primary, summary.primary != nil { meterValues.append(summary.primary) }
-                if items.secondary, summary.secondary != nil { meterValues.append(summary.secondary) }
-                if meterValues.isEmpty, items.primary || items.secondary, let monthly = summary.monthly {
-                    meterValues.append(monthly)
+                func append(_ label: String, _ total: QuotaTotal) {
+                    accountLabels.append(label)
+                    totals.append(total)
+                    meterValues.append(total.fill)
                 }
-                if meterValues.isEmpty {
-                    // Keep the item visible and clickable even when every window is hidden or unknown.
-                    meterValues.append(summary.primary ?? summary.secondary ?? summary.monthly)
+                if fiveHours.reported == 0 && week.reported == 0 && summary.monthly != nil {
+                    append("M", QuotaTotal(displayed.map { $0.usage?.monthlyRemainingPercent }))
+                } else {
+                    if items.secondary { append("W", week) }
+                    if items.primary || !items.secondary { append("5h", fiveHours) }
                 }
             }
         } else {
@@ -3242,7 +3797,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         let button = statusItem.button
         // The app logo marks the item when every component is off, keeping it visible/clickable.
-        let statusImage = statusBarImage(meterValues: meterValues, meterStyle: meterStyle, graphPoints: graphPoints, chartStyle: settings.usageChartStyle, colorMode: colorMode, overflowCount: accountOverflow, labels: accountLabels, windows: meterWindows)
+        let statusImage = statusBarImage(meterValues: meterValues, totals: totals, countdown: countdown, meterStyle: meterStyle, graphPoints: graphPoints, chartStyle: settings.usageChartStyle, colorMode: colorMode, overflowCount: accountOverflow, labels: accountLabels, windows: meterWindows)
             ?? (components.usage || components.chart ? nil : statusBarLogoImage())
         if let image = statusImage {
             button?.image = image
@@ -3258,15 +3813,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             title.addAttribute(.foregroundColor, value: NSColor.labelColor.withAlphaComponent(0.4),
                                range: NSRange(location: 0, length: title.length))
         }
+        if MenuProfile.preview {
+            title.append(NSAttributedString(string: " DEV", attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)]))
+            if button?.image != nil { button?.imagePosition = .imageLeading }
+            button?.setAccessibilityLabel("Codex LB Menu DEV · \(displayed.count) accounts")
+        }
         button?.attributedTitle = title
         button?.appearsDisabled = offlineSince != nil
 
         var tooltip = [
-            "5h \(summary.primary.map(formatPercent) ?? "--") · Weekly \(summary.secondary.map(formatPercent) ?? "--")",
-            "Average remaining across \(summary.countedCount) usable account(s); paused and re-auth accounts are excluded.",
+            "Weekly \(week.detail) · 5h \(fiveHours.detail)",
+            "Usable quota across \(displayed.count) connected accounts.",
         ]
+        if let countdown {
+            tooltip[0] += " · Next 5h reset in \(countdown.text)"
+        }
+        if meterStyle == .combined {
+            button?.setAccessibilityLabel("\(MenuProfile.preview ? "Codex LB Menu DEV" : appDisplayName) · \(displayed.count) accounts · \(tooltip[0])")
+        }
         if meterStyle == .accounts || meterStyle == .accountsLabeled {
-            var perAccount = overview.accounts
+            var perAccount = displayed
                 .filter { isCountedForQuota(status: $0.status) }
                 .compactMap { account -> (Double, String)? in
                     // Both windows read better than the tightest alone when the account has two — the
@@ -3307,6 +3873,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if offlineSince != nil {
             tooltip.insert("\(staleDataLabel(lastSuccess: lastRefreshedAt)): \(latestError ?? "server unreachable")", at: 0)
         }
+        if MenuProfile.preview { tooltip.insert("Codex LB Menu · Read-only preview", at: 0) }
         button?.toolTip = tooltip.joined(separator: "\n")
     }
 
@@ -3337,51 +3904,58 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     /// Meter image for the chosen shape. Monochrome renders as a template image so macOS tints it.
-    private func quotaMeterImage(_ values: [Double?], meterStyle: MeterStyle, colorMode: StatusBarColorMode, overflowCount: Int = 0, labels: [String?]? = nil, windows: [[Double?]]? = nil) -> NSImage {
-        let tones = values.map { $0.map { statusMeterTone(quotaTone(for: $0), mode: colorMode) } ?? nil }
+    private func quotaMeterImage(_ values: [Double?], totals: [QuotaTotal], countdown: FiveHourCountdown?, meterStyle: MeterStyle, colorMode: StatusBarColorMode, overflowCount: Int = 0, labels: [String?]? = nil, windows: [[Double?]]? = nil) -> NSImage {
+        let tones = values.map { $0.map { statusMeterTone(quotaTone(for: $0, limits: SettingsStore.limits), mode: colorMode) } ?? nil }
         let isTemplate = tones.allSatisfy { $0 == nil }
         let image: NSImage
         switch meterStyle {
-        case .combined, .combinedPercent:
-            // One rounded bar per shown window (5h, Weekly), stacked; `.combinedPercent` adds the
-            // first window's percent beside them.
+        case .combined:
             let height: CGFloat = 19
-            let barHeight = AccountMeterMetrics.barHeight
-            let gap: CGFloat = 3
             let barWidth: CGFloat = 34
-            let count = max(values.count, 1)
-            let percentText = meterStyle == .combinedPercent
-                ? (values.first ?? nil).map(formatPercent) ?? ""
-                : ""
-            let percentWidth = percentText.isEmpty
-                ? 0
-                : AccountMeterMetrics.percentGap + (percentText as NSString).size(withAttributes: [.font: AccountMeterMetrics.percentFont]).width.rounded(.up)
-            image = menuBarImage(width: barWidth + percentWidth, height: height) { [weak self] in
-                let total = CGFloat(count) * barHeight + CGFloat(count - 1) * gap
-                // Whole-point origin: a half-point would soften both bar edges at 1x.
-                var y = ((height - total) / 2).rounded() + total - barHeight
+            let gap: CGFloat = 9
+            let font = AccountMeterMetrics.percentFont
+            let titles = values.indices.map { labels?[$0] ?? "" }
+            var texts = totals.map(\.text)
+            if let countdown, let index = titles.firstIndex(of: "5h") {
+                texts[index] += "  \(countdown.text)"
+            }
+            func width(_ text: String) -> CGFloat {
+                (text as NSString).size(withAttributes: [.font: font]).width.rounded(.up)
+            }
+            let widths = values.indices.map { index in
+                width(titles[index]) + 4 + barWidth + 4 + width(texts[index])
+            }
+            image = menuBarImage(width: widths.reduce(0, +) + gap * CGFloat(max(0, values.count - 1)), height: height) { [weak self] in
+                func draw(_ text: String, at x: CGFloat) {
+                    let size = (text as NSString).size(withAttributes: [.font: font])
+                    (text as NSString).draw(at: NSPoint(x: x, y: ((height - size.height) / 2).rounded()),
+                                           withAttributes: [.font: font, .foregroundColor: menuBarInk()])
+                }
+                // Include the percent glyph’s overshoot and align both edges to physical pixels.
+                let scale = NSGraphicsContext.current?.cgContext.ctm.d.magnitude ?? 1
+                let barHeight = (font.capHeight * scale).rounded(.up) / scale + 1
+                let barY = (((height - barHeight) / 2) * scale).rounded(.down) / scale
+                var x: CGFloat = 0
                 for (index, value) in values.enumerated() {
-                    let track = NSRect(x: 0, y: y, width: barWidth, height: barHeight)
+                    draw(titles[index], at: x)
+                    let barX = x + width(titles[index]) + 4
+                    let track = NSRect(x: barX, y: barY, width: barWidth, height: barHeight)
+                    let path = NSBezierPath(roundedRect: track, xRadius: barHeight / 2, yRadius: barHeight / 2)
                     menuBarInk().withAlphaComponent(0.25).setFill()
-                    NSBezierPath(roundedRect: track, xRadius: barHeight / 2, yRadius: barHeight / 2).fill()
-                    if let value {
-                        let fraction = CGFloat(min(max(value, 0), 100) / 100)
-                        var fill = track
-                        fill.size.width = max(fraction > 0 ? barHeight : 0, track.width * fraction)
+                    path.fill()
+                    if let value, value > 0 {
+                        NSGraphicsContext.saveGraphicsState()
+                        path.addClip()
                         let color = tones[index].flatMap { self?.menuBarColor($0) } ?? menuBarInk()
                         color.setFill()
-                        NSBezierPath(roundedRect: fill, xRadius: barHeight / 2, yRadius: barHeight / 2).fill()
+                        NSRect(x: barX, y: track.minY, width: track.width * CGFloat(value / 100), height: barHeight).fill()
+                        NSGraphicsContext.restoreGraphicsState()
                     }
-                    y -= barHeight + gap
-                }
-                if !percentText.isEmpty {
-                    let size = (percentText as NSString).size(withAttributes: [.font: AccountMeterMetrics.percentFont])
-                    (percentText as NSString).draw(
-                        at: NSPoint(x: barWidth + AccountMeterMetrics.percentGap, y: ((height - size.height) / 2).rounded()),
-                        withAttributes: [.font: AccountMeterMetrics.percentFont, .foregroundColor: menuBarInk()]
-                    )
+                    draw(texts[index], at: track.maxX + 4)
+                    x += widths[index] + gap
                 }
             }
+
         case .accounts, .accountsLabeled:
             // One bar per counted account in a single row, in the server's account order
             // (see `statusBarAccountMeter`), up to 10 bars then a `+N` marker. Each bar shows the
@@ -3389,14 +3963,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             // above the bar (and widens the bars so the longest label fits without clipping).
             let showsLabel = meterStyle == .accountsLabeled
             let height: CGFloat = showsLabel ? 20 : 18
-            let barHeight: CGFloat = 6
+            let barHeight = AccountMeterMetrics.barHeight
             let gap = AccountMeterMetrics.gap
             let barWidth = AccountMeterMetrics.barWidth
             let percentGap = AccountMeterMetrics.percentGap
             let cellWidths = AccountMeterMetrics.cellWidths(values: values)
             let width = AccountMeterMetrics.imageWidth(cellWidths: cellWidths, overflow: overflowCount)
             image = menuBarImage(width: width, height: height) { [weak self] in
-                let barY: CGFloat = showsLabel ? 2 : (height - barHeight) / 2
+                let barY: CGFloat = showsLabel ? 0 : ((height - barHeight) / 2).rounded()
                 let percentFont = AccountMeterMetrics.percentFont
                 var x: CGFloat = 0
                 // The color is resolved at the call site: a nested function is nonisolated here, and
@@ -3420,7 +3994,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     if cellWindows.count > 1 {
                         let half = ((barWidth - 2) / 2).rounded(.down)
                         for (slot, windowValue) in cellWindows.prefix(2).enumerated() {
-                            let tone = statusMeterTone(quotaTone(for: windowValue), mode: colorMode)
+                            let tone = statusMeterTone(quotaTone(for: windowValue, limits: SettingsStore.limits), mode: colorMode)
                             drawBar(
                                 in: NSRect(x: x + CGFloat(slot) * (half + 2), y: barY, width: half, height: barHeight),
                                 value: windowValue,
@@ -3559,10 +4133,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     /// Combines the meter and graph into one status-bar image, or nil when neither is shown.
-    private func statusBarImage(meterValues: [Double?], meterStyle: MeterStyle, graphPoints: [Double]?, chartStyle: UsageChartStyle, colorMode: StatusBarColorMode, overflowCount: Int = 0, labels: [String?]? = nil, windows: [[Double?]]? = nil) -> NSImage? {
+    private func statusBarImage(meterValues: [Double?], totals: [QuotaTotal], countdown: FiveHourCountdown?, meterStyle: MeterStyle, graphPoints: [Double]?, chartStyle: UsageChartStyle, colorMode: StatusBarColorMode, overflowCount: Int = 0, labels: [String?]? = nil, windows: [[Double?]]? = nil) -> NSImage? {
         var images: [NSImage] = []
         if !meterValues.isEmpty {
-            images.append(quotaMeterImage(meterValues, meterStyle: meterStyle, colorMode: colorMode, overflowCount: overflowCount, labels: labels, windows: windows))
+            images.append(quotaMeterImage(meterValues, totals: totals, countdown: countdown, meterStyle: meterStyle, colorMode: colorMode, overflowCount: overflowCount, labels: labels, windows: windows))
         }
         if let graphPoints, graphPoints.count >= 2 {
             images.append(usageGraphImage(graphPoints, chartStyle: chartStyle))
@@ -3598,6 +4172,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func rebuildMenu(updateVisiblePanel: Bool = false) {
+        syncAccounts()
         let previousMenu = statusItem.menu
         let menu = NSMenu()
         menu.delegate = self
@@ -3607,7 +4182,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let overview {
             if !overview.accounts.isEmpty {
                 let accountsPanel = AccountsPanelView(
-                    accounts: overview.accounts,
+                    accounts: overview.accounts.map { $0.forDisplay(mainAccount) },
                     isRefreshing: isRefreshing,
                     lastRefreshedAt: lastRefreshedAt,
                     refreshTarget: self,
@@ -3616,7 +4191,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     accountMutations: accountMutations,
                     accountActionTarget: self,
                     statusAction: #selector(toggleAccountStatus(_:)),
-                    routingAction: #selector(changeRoutingPolicy(_:)),
                     resetAction: #selector(resetCreditTapped(_:)),
                     sort: settings.accountSort,
                     filter: settings.accountFilter,
@@ -3629,76 +4203,43 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                         return nil
                     }
                 )
-                let panels: [NSView] = settings.showUsageSummary
+                let panels: [NSView] = !MenuProfile.preview && settings.showUsageSummary
                     ? [accountsPanel, UsageSummaryView(overview: overview, period: settings.usagePeriod, chartStyle: settings.usageChartStyle)]
                     : [accountsPanel]
                 menu.addItem(viewItem(StackedPanelView(panels: panels)))
             } else {
                 menu.addItem(viewItem(StatusMessageView(
                     title: appDisplayName,
-                    message: "No accounts imported yet.",
+                    message: MenuProfile.preview ? "No local accounts found." : "Add a ChatGPT account in Settings.",
                     detail: "Server: \(settings.baseURLString)"
                 )))
             }
         } else if let latestError {
             menu.addItem(viewItem(StatusMessageView(
-                title: latestError.hasPrefix("Dashboard login required") ? "Login required" : "Codex LB Connection Error",
+                title: latestError.hasPrefix("Unlock accounts in Settings") ? "Login required" : "Codex LB Connection Error",
                 message: latestError,
                 detail: "Server: \(settings.baseURLString)"
             )))
         } else {
             menu.addItem(viewItem(StatusMessageView(
                 title: appDisplayName,
-                message: isRefreshing ? "Refreshing usage data..." : "No data loaded yet.",
+                message: isRefreshing ? "Refreshing usage data..." : "Starting local engine…",
                 detail: "Server: \(settings.baseURLString)"
             )))
         }
 
         menu.addItem(.separator())
-        if let availableUpdate {
-            let item = actionItem("Update to v\(availableUpdate.version)...", #selector(installAvailableUpdate))
-            item.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: nil)
-            menu.addItem(item)
-        }
         // macOS adds a gear to "Settings..." on its own; give every row an icon so titles share one column.
         func withIcon(_ item: NSMenuItem, _ symbol: String) -> NSMenuItem {
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             return item
         }
-        menu.addItem(withIcon(actionItem("Open Dashboard", #selector(openDashboard)), "safari"))
-        if let sessionLabel = sessionMenuLabel(authenticated: authSession?.authenticated == true, role: authSession?.role) {
-            // Signed in: one item; switching roles and signing out live in its submenu.
-            let session = NSMenuItem(title: sessionLabel, action: nil, keyEquivalent: "")
-            session.image = NSImage(systemSymbolName: "person.crop.circle", accessibilityDescription: nil)
-            let submenu = NSMenu()
-            if authSession?.role == "admin" {
-                submenu.addItem(actionItem("Switch to Guest...", #selector(loginGuest)))
-            } else {
-                submenu.addItem(actionItem("Log In as Admin...", #selector(loginAdmin)))
-            }
-            // Passwordless dashboards (auth disabled) have no session to end.
-            if authSession?.passwordRequired == true || authSession?.guestAccessEnabled == true {
-                submenu.addItem(.separator())
-                submenu.addItem(actionItem("Sign Out", #selector(signOut)))
-            }
-            session.submenu = submenu
-            menu.addItem(session)
-        } else {
-            menu.addItem(withIcon(actionItem("Admin Login...", #selector(loginAdmin)), "person.badge.key"))
-            menu.addItem(withIcon(actionItem("Guest Login...", #selector(loginGuest)), "person"))
+        if engine.running && authSession?.authenticated == true && authSession?.passwordRequired == true {
+            menu.addItem(withIcon(actionItem("Lock Accounts", #selector(signOut)), "lock"))
         }
-        menu.addItem(.separator())
         let settingsItem = actionItem("Settings...", #selector(openSettings))
         settingsItem.keyEquivalent = ","
         menu.addItem(withIcon(settingsItem, "gearshape"))
-        menu.addItem(withIcon(actionItem("Check for Updates...", #selector(checkForUpdatesManually)), "arrow.triangle.2.circlepath"))
-        if let latest = serverUpdateVersion {
-            // Only takes a row when there is something to act on.
-            let item = actionItem("codex-lb v\(latest) Available...", #selector(openServerRelease))
-            item.image = NSImage(systemSymbolName: "arrow.up.circle", accessibilityDescription: nil)
-            item.toolTip = "Open the codex-lb release notes"
-            menu.addItem(item)
-        }
         menu.addItem(.separator())
         let quitItem = actionItem("Quit", #selector(quit))
         quitItem.keyEquivalent = "q"
@@ -3754,18 +4295,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    @objc private func changeRoutingPolicy(_ sender: BadgeView) {
-        guard authSession?.role == "admin",
-              let accountId = sender.accountId,
-              let currentPolicy = sender.currentValue else {
-            return
-        }
-        performAccountMutation(
-            accountId: accountId,
-            mutation: .routingPolicy(nextRoutingPolicy(after: currentPolicy))
-        )
-    }
-
     private func performAccountMutation(accountId: String, mutation: AccountMutation) {
         guard authSession?.role == "admin", accountMutations[accountId] == nil else {
             return
@@ -3781,8 +4310,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     try await client.pauseAccount(accountId)
                 case .reactivate:
                     try await client.reactivateAccount(accountId)
-                case .routingPolicy(let routingPolicy):
-                    try await client.updateRoutingPolicy(accountId: accountId, routingPolicy: routingPolicy)
                 case .alias(let alias):
                     try await client.setAlias(accountId: accountId, alias: alias)
                 case .limitWarmup(let enabled):
@@ -4013,8 +4540,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    private func startReauth(account: AccountSummary, method: String) {
-        let accountId = account.accountId
+    private func startReauth(account: AccountSummary?, method: String) {
+        guard engine.running, authSession?.authenticated == true, authSession?.role == "admin" else { return }
+        let accountId = account?.accountId ?? newAccount
+        if let flow = reauthFlows[accountId] {
+            presentReauthInstructions(flow)
+            return
+        }
         guard accountMutations[accountId] == nil else {
             return
         }
@@ -4022,23 +4554,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         // which would leave that account stuck on "Signing in..." until its flow expires.
         if method == "device",
            let pending = reauthFlows.values.first(where: { $0.method == "device" && $0.accountId != accountId }) {
-            showError("A device sign-in for \(pending.accountName) is already in progress. Finish it, or cancel it from that account's status badge, before starting another.")
+            showError("A device sign-in for \(pending.accountName) is already in progress. Finish it, or cancel it from Settings, before starting another.")
             return
         }
         accountMutations[accountId] = .reauth
         rebuildMenu(updateVisiblePanel: isMenuOpen)
 
-        Task {
+        Task { [self] in
             let response: OAuthStartResponse
             do {
-                response = try await client.startOAuth(method: method, accountId: accountId)
+                response = try await client.startOAuth(method: method, accountId: account?.accountId)
             } catch {
                 accountMutations.removeValue(forKey: accountId)
                 rebuildMenu(updateVisiblePanel: isMenuOpen)
                 showError("Could not start sign-in: \(error.localizedDescription)")
                 return
             }
-            let flow = ReauthFlow(accountId: accountId, accountName: accountTitle(account), response: response)
+            let flow = ReauthFlow(accountId: accountId, accountName: account.map(accountTitle) ?? "your ChatGPT account", response: response)
             // The server falls back to device flow if it cannot bind the browser callback port.
             if flow.method == "browser", flow.authorizationURL == nil {
                 accountMutations.removeValue(forKey: accountId)
@@ -4047,6 +4579,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 return
             }
             reauthFlows[accountId] = flow
+            syncAccounts()
             flow.pollTask = Task { [weak self] in
                 await self?.pollReauth(flow)
             }
@@ -4096,7 +4629,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             alert.informativeText = """
             Complete the ChatGPT sign-in in your browser. This app detects completion automatically.
 
-            If the browser ends on a page that fails to load (localhost:1455, e.g. the server runs on another machine), copy that page's full URL and paste it below. Expires in \(remaining).
+            If the browser ends on a page that fails to load (localhost:1455), copy that page's full URL and paste it below. Expires in \(remaining).
             """
             let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
             input.placeholderString = "http://localhost:1455/auth/callback?code=..."
@@ -4187,7 +4720,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     return
                 }
             } catch ClientError.unauthorized {
-                await finishReauth(flow, errorMessage: "Dashboard session expired. Log in again and retry.")
+                await finishReauth(flow, errorMessage: "Local session expired. Log in again and retry.")
                 return
             } catch {
                 consecutiveFailures += 1
@@ -4198,7 +4731,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
         if !Task.isCancelled {
-            await finishReauth(flow, errorMessage: "Sign-in timed out. Start again from the account badge.")
+            await finishReauth(flow, errorMessage: "Sign-in timed out. Start again from Settings.")
         }
     }
 
@@ -4216,7 +4749,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         await refreshWhenIdle(menuWasOpen: isMenuOpen)
         if let errorMessage {
-            showError("Re-authentication for \(flow.accountName) failed: \(errorMessage)")
+            showError("Sign-in failed: \(errorMessage)")
+        } else if flow.accountId == newAccount {
+            showInfo(title: "Signed in", message: "Your ChatGPT account is connected.")
         } else {
             showInfo(title: "Re-authenticated", message: "\(flow.accountName) is signed in again.")
         }
@@ -4255,10 +4790,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    @objc private func openDashboard() {
-        NSWorkspace.shared.open(settings.baseURL)
-    }
-
     @objc private func toggleLaunchAtLogin() {
         let service = SMAppService.mainApp
         do {
@@ -4279,41 +4810,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    private func applyServerURL(_ value: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme), url.host != nil else {
-            showError("Enter a full URL such as http://127.0.0.1:2455.")
-            settingsWindow?.reload()
-            return
-        }
-        guard trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/")) != settings.baseURLString else {
-            return
-        }
-        settings.baseURLString = trimmed
-        serverRuntime = nil
-        serverUpdateVersion = nil
-        serverReleaseURL = nil
-        lastServerVersionCheck = nil
-        offlineSince = nil
-        cancelAllReauthFlows()
-        notifier.reset()
-        overview = nil
-        client = CodexLBClient(settings: settings)
-        autoLoginAttemptedForURL = nil
-        refreshGeneration += 1
-        liveResetCredits.removeAll()
-        resetCreditProbeDates.removeAll()
-        accountsWithoutConsumableCredits.removeAll()
-        Task {
-            await refreshWhenIdle(menuWasOpen: isMenuOpen)
-        }
-    }
-
     @objc private func loginAdmin() {
         guard let password = promptText(
             title: "Admin login",
-            message: "Enter the codex-lb dashboard password.",
+            message: "Enter the existing codex-lb admin password.",
             defaultValue: "",
             secure: true
         ) else {
@@ -4326,7 +4826,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 if session.totpRequiredOnLogin {
                     guard let code = promptText(
                         title: "TOTP required",
-                        message: "Enter the dashboard TOTP code.",
+                        message: "Enter the local TOTP code.",
                         defaultValue: "",
                         secure: false
                     ) else {
@@ -4337,35 +4837,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 let status = DashboardPasswordStore.save(password, role: .admin, for: baseURL)
                 settings.setLoginRole(.admin, for: baseURL)
                 await refreshWhenIdle(menuWasOpen: isMenuOpen)
+                settingsWindow?.reload()
                 if status != errSecSuccess {
                     showError("Admin login succeeded, but the password could not be saved in Keychain (error \(status)).")
-                }
-            } catch {
-                showError(error.localizedDescription)
-            }
-        }
-    }
-
-    @objc private func loginGuest() {
-        guard let password = promptText(
-            title: "Guest login",
-            message: "Enter guest password, or leave blank for passwordless guest access.",
-            defaultValue: "",
-            secure: true
-        ) else {
-            return
-        }
-        Task {
-            do {
-                let baseURL = settings.baseURLString
-                _ = try await client.loginGuest(password: password.isEmpty ? nil : password)
-                let status = password.isEmpty
-                    ? DashboardPasswordStore.delete(.guest, for: baseURL)
-                    : DashboardPasswordStore.save(password, role: .guest, for: baseURL)
-                settings.setLoginRole(.guest, for: baseURL)
-                await refreshWhenIdle(menuWasOpen: isMenuOpen)
-                if status != errSecSuccess {
-                    showError("Guest login succeeded, but its Keychain entry could not be updated (error \(status)).")
                 }
             } catch {
                 showError(error.localizedDescription)
@@ -4383,9 +4857,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 showError("Could not sign out: \(error.localizedDescription)")
                 return
             }
-            for cookie in HTTPCookieStorage.shared.cookies(for: settings.baseURL) ?? [] {
-                HTTPCookieStorage.shared.deleteCookie(cookie)
-            }
+            cancelAllReauthFlows()
             autoLoginAttemptedForURL = settings.baseURLString
             authSession = nil
             await refreshWhenIdle(menuWasOpen: isMenuOpen)
@@ -4394,6 +4866,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func forgetSavedLogin() {
         let baseURL = settings.baseURLString
+        guard confirmDestructive(title: "Forget the shared admin login?",
+            message: "This removes the saved local password from Keychain for both menu apps. Connected ChatGPT accounts stay signed in.",
+            confirmTitle: "Forget Login") else { return }
         let statuses = [DashboardPasswordStore.delete(.admin, for: baseURL), DashboardPasswordStore.delete(.guest, for: baseURL)]
         settingsWindow?.reload()
         if let failure = statuses.first(where: { $0 != errSecSuccess }) {
@@ -4431,7 +4906,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             menuItem.isEnabled = enabled
             return menuItem
         }
-        menu.addItem(item("Open in Dashboard", #selector(openAccountInDashboard(_:)), symbol: "safari"))
         menu.addItem(item("Copy Email", #selector(copyAccountEmail(_:)), symbol: "envelope", enabled: !account.email.isEmpty))
         menu.addItem(item("Copy Account ID", #selector(copyAccountID(_:)), symbol: "number"))
         let canWrite = authSession?.role == "admin" && offlineSince == nil && accountMutations[accountId] == nil
@@ -4450,7 +4924,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         if authSession?.role != "admin" {
             menu.addItem(.separator())
-            let hint = NSMenuItem(title: "Admin login required to change accounts", action: nil, keyEquivalent: "")
+            let hint = NSMenuItem(title: MenuProfile.preview ? "Read-only preview" : "Admin login required to change accounts", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             menu.addItem(hint)
         }
@@ -4492,19 +4966,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             cursor += width + AccountMeterMetrics.gap
         }
         return nil
-    }
-
-    @objc private func openAccountInDashboard(_ sender: NSMenuItem) {
-        guard let accountId = sender.representedObject as? String,
-              var components = URLComponents(url: settings.baseURL, resolvingAgainstBaseURL: false) else {
-            return
-        }
-        components.path = (components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path) + "/accounts"
-        components.queryItems = [URLQueryItem(name: "selected", value: accountId)]
-        if let url = components.url {
-            statusItem.menu?.cancelTracking()
-            NSWorkspace.shared.open(url)
-        }
     }
 
     @objc private func copyAccountEmail(_ sender: NSMenuItem) {
@@ -4557,7 +5018,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     // MARK: - Global shortcut
 
     private func updateGlobalHotKey() {
-        if settings.globalHotKeyEnabled {
+        if !MenuProfile.preview && settings.globalHotKeyEnabled {
             if hotKey == nil {
                 hotKey = GlobalHotKey { [weak self] in
                     NSApp.activate(ignoringOtherApps: true)
@@ -4582,22 +5043,62 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     self?.handleSettingsChange(change)
                 }
             }
-            self.settingsWindow?.show(appVersion: self.updater.currentVersion)
-            self.lastServerVersionCheck = nil
-            Task { await self.checkServerVersionIfDue() }
+            self.syncAccounts()
+            self.settingsWindow?.show(appVersion: MenuProfile.version)
+            self.refreshActivity()
         }
+    }
+
+    private func syncAccounts() {
+        settingsWindow?.updateAccounts(overview?.accounts ?? [], running: engine.running,
+            ready: overview != nil && (MenuProfile.preview || (authSession?.authenticated == true && authSession?.role == "admin")),
+            error: latestError, pending: Set(reauthFlows.keys), adding: reauthFlows[newAccount] != nil,
+            main: mainAccount, saving: savingMain)
     }
 
     private func handleSettingsChange(_ change: SettingsChange) {
         switch change {
-        case .serverURL(let value):
-            applyServerURL(value)
+        case .selectMain(let id, let reserve, let margin):
+            guard !savingMain, engine.running, account(withId: id) != nil,
+                  MenuProfile.preview || (authSession?.authenticated == true && authSession?.role == "admin"),
+                  mainAccount != nil else {
+                syncAccounts()
+                return
+            }
+            savingMain = true
+            settingsWindow?.setMainBusy()
+            let generation = refreshGeneration
+            Task {
+                defer {
+                    savingMain = false
+                    syncAccounts()
+                }
+                do {
+                    let updated = try await client.changeMainAccount(id, reserve: reserve, buffer: margin)
+                    guard generation == refreshGeneration else { return }
+                    self.mainAccount = updated
+                    self.updateStatusTitle()
+                    self.rebuildMenu(updateVisiblePanel: true)
+                } catch {
+                    self.mainAccount = nil
+                    await refreshWhenIdle(menuWasOpen: false)
+                    showError("Could not confirm the main account. " + error.localizedDescription)
+                }
+            }
+        case .addAccount(let method): startReauth(account: nil, method: method)
+        case .reauthenticate(let id): presentRecoveryOptions(accountId: id)
+        case .unlock: loginAdmin()
+        case .retryEngine:
+            latestError = nil
+            engine.start()
+            rebuildMenu()
         case .launchAtLogin:
             toggleLaunchAtLogin()
         case .notifications(let enabled):
             setNotifications(enabled)
         case .display:
             updateStatusTitle()
+            rebuildMenu(updateVisiblePanel: true)
         case .menuContent(let periodChanged):
             if periodChanged {
                 Task { await refreshWhenIdle(menuWasOpen: false) }
@@ -4608,11 +5109,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             // The style drives both the status-bar sparkline and the menu chart.
             updateStatusTitle()
             rebuildMenu()
-        case .checkForUpdates:
-            Task { await checkForUpdates(userInitiated: true) }
-        case .checkServerVersion:
-            lastServerVersionCheck = nil
-            Task { await checkServerVersionIfDue() }
         case .appearance:
             applyAppearance()
         case .hotKey:
@@ -4636,7 +5132,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     /// Accessory apps have no visible main menu, but its key equivalents still route Cmd-C/V/X/A/Z
-    /// to text fields (server URL, passwords, OAuth callback URL).
+    /// to text fields (passwords, OAuth callback URL).
     private func installEditMenu() {
         let main = NSMenu()
         let editItem = NSMenuItem()
@@ -4655,175 +5151,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         NSApp.mainMenu = main
     }
 
-    // MARK: - App updates
-
-    @objc private func checkForUpdatesManually() {
-        afterMenuCloses { [weak self] in
-            Task { await self?.checkForUpdates(userInitiated: true) }
-        }
-    }
-
-    @objc private func installAvailableUpdate() {
-        afterMenuCloses { [weak self] in
-            guard let self, let update = self.availableUpdate else { return }
-            self.promptForUpdate(update, userInitiated: true)
-        }
-    }
-
-    private func checkForUpdates(userInitiated: Bool) async {
-        guard userInitiated || settings.autoCheckUpdates, !isInstallingUpdate else {
-            return
-        }
-        do {
-            let update = try await updater.checkForUpdate()
-            availableUpdate = update
-            rebuildMenu(updateVisiblePanel: isMenuOpen)
-            guard let update else {
-                if userInitiated {
-                    showInfo(title: "You're up to date", message: "Codex LB Status v\(updater.currentVersion) is the latest version.")
-                }
-                return
-            }
-            // Automatic checks respect "Skip This Version"; the menu item still offers it.
-            if userInitiated || settings.skippedAppVersion != update.version {
-                promptForUpdate(update, userInitiated: userInitiated)
-            }
-        } catch {
-            if userInitiated {
-                showError("Could not check for updates: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func promptForUpdate(_ update: AppUpdater.Update, userInitiated: Bool) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Codex LB Status v\(update.version) is available"
-        var notes = (update.release.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if notes.count > 900 {
-            notes = String(notes.prefix(900)) + "..."
-        }
-        let blocker = updater.installBlocker()
-        alert.informativeText = [
-            "You have v\(updater.currentVersion).",
-            notes.isEmpty ? nil : notes,
-            blocker,
-        ].compactMap { $0 }.joined(separator: "\n\n")
-        alert.addButton(withTitle: blocker == nil ? "Install and Relaunch" : "Open Download Page")
-        alert.addButton(withTitle: "Later")
-        if !userInitiated {
-            alert.addButton(withTitle: "Skip This Version")
-        }
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            if blocker == nil {
-                Task { await installUpdate(update) }
-            } else {
-                NSWorkspace.shared.open(update.release.htmlUrl)
-            }
-        case .alertThirdButtonReturn:
-            settings.skippedAppVersion = update.version
-        default:
-            break
-        }
-    }
-
-    private func installUpdate(_ update: AppUpdater.Update) async {
-        guard !isInstallingUpdate else {
-            return
-        }
-        isInstallingUpdate = true
-        let progress = UpdateProgressWindow(title: "Updating Codex LB Status")
-        progress.show()
-        do {
-            try await updater.install(update) { step in
-                progress.update(step.message, fraction: step.fraction, detail: step.detail)
-            }
-        } catch {
-            progress.close()
-            isInstallingUpdate = false
-            let alert = NSAlert()
-            alert.messageText = "Update failed"
-            alert.informativeText = error.localizedDescription
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Open Download Page")
-            alert.addButton(withTitle: "Close")
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(update.release.htmlUrl)
-            }
-        }
-    }
-
-    // MARK: - codex-lb server updates
-
-    /// Prefers the server's own check (`/api/runtime/version`, which also works for remote servers);
-    /// falls back to GitHub Releases vs the `X-App-Version` header on servers without that endpoint.
-    /// Runs at most hourly and notifies once per new server release.
-    private func checkServerVersionIfDue() async {
-        if let lastServerVersionCheck, Date().timeIntervalSince(lastServerVersionCheck) < 3_600 {
-            return
-        }
-        lastServerVersionCheck = Date()
-        var current: String?
-        var latest: String?
-        var source = "server"
-        if let runtime = try? await client.getRuntimeVersion() {
-            serverRuntime = runtime
-            current = runtime.currentVersion
-            latest = runtime.latestVersion
-            if runtime.latestVersion == nil {
-                source = "GitHub"
-            }
-        } else {
-            current = client.serverVersion
-            source = "GitHub"
-        }
-        if latest == nil, current != nil, let release = try? await updater.latestReleaseTag(repo: "Soju06/codex-lb") {
-            latest = release.tag
-            serverReleaseURL = release.url
-        }
-        // Opt-in: prereleases can be newer than the server's own idea of "latest".
-        if settings.includePrereleases,
-           let release = try? await updater.latestReleaseTag(repo: "Soju06/codex-lb", includePrereleases: true),
-           latest.map({ isNewerVersion(release.tag, than: $0) }) ?? true {
-            latest = release.tag
-            serverReleaseURL = release.url
-            source = "GitHub"
-        }
-        guard let current else {
-            settingsWindow?.setServerStatus("Server version unavailable")
-            return
-        }
-        let normalizedLatest = latest.map { $0.hasPrefix("v") ? String($0.dropFirst()) : $0 }
-        let newer = normalizedLatest.flatMap { isNewerVersion($0, than: current) ? $0 : nil }
-            ?? (serverRuntime?.updateAvailable == true ? normalizedLatest : nil)
-        serverUpdateVersion = newer
-        rebuildMenu(updateVisiblePanel: isMenuOpen)
-        // Short enough for the settings row: the label truncates rather than widening the window.
-        let checked = DateFormatters.timeOnly.string(from: Date())
-        let sourceNote = source == "server" ? "the server's /api/runtime/version" : "GitHub Releases"
-        let toolTip = "Checked against \(sourceNote) at \(checked)."
-        if let newer {
-            settingsWindow?.setServerStatus("v\(current) → v\(newer) · \(checked)", toolTip: toolTip)
-            if settings.notifiedServerVersion != newer {
-                settings.notifiedServerVersion = newer
-                notifier.postServerUpdate(current: current, latest: newer)
-            }
-        } else if normalizedLatest != nil {
-            settingsWindow?.setServerStatus("v\(current) · up to date · \(checked)", toolTip: toolTip)
-        } else {
-            settingsWindow?.setServerStatus("v\(current) · latest version unknown", toolTip: toolTip)
-        }
-    }
-
-    @objc private func openServerRelease() {
-        let fallback = "https://github.com/Soju06/codex-lb/releases/latest"
-        if let url = serverRuntime?.releaseUrl.flatMap(URL.init(string:)) ?? serverReleaseURL ?? URL(string: fallback) {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     @objc private func quit() {
+        if engine.running && !MenuProfile.preview {
+            guard confirmDestructive(
+                title: "Quit and stop the local proxy?",
+                message: "Codex uses this app on port 2455. Quitting may interrupt active chats and prevents new requests until the proxy starts again.",
+                confirmTitle: "Quit and Stop Proxy"
+            ) else { return }
+        }
         NSApp.terminate(nil)
     }
 
@@ -4855,7 +5190,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func showError(_ message: String) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Codex LB Status"
+        alert.messageText = "Codex LB Menu"
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
@@ -4913,7 +5248,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             let granted = await notifier.setEnabled(enable)
             settingsWindow?.reload()
             if enable && !granted {
-                showError("Notifications are blocked. Allow \"Codex LB Status\" in System Settings > Notifications.")
+                showError("Notifications are blocked. Allow \"Codex LB Menu\" in System Settings > Notifications.")
             }
         }
     }
@@ -4927,8 +5262,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func versionFooterText() -> String {
-        var parts = ["Status Bar v\(updater.currentVersion)"]
-        if let server = (serverRuntime?.currentVersion ?? client.serverVersion)?.trimmingCharacters(in: .whitespaces), !server.isEmpty {
+        var parts = ["Codex LB Menu v\(MenuProfile.version)"]
+        if let server = client.serverVersion?.trimmingCharacters(in: .whitespaces), !server.isEmpty {
             parts.append("codex-lb v\(server.hasPrefix("v") ? String(server.dropFirst()) : server)")
         }
         return parts.joined(separator: " · ")

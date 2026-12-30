@@ -4,6 +4,8 @@ import Foundation
 private enum StatusBarLogicTests {
     static func main() {
         aggregationAndAlertTests()
+        resetTests()
+        countdownTests()
         displayAndPaceTests()
         versionTests()
         accountListTests()
@@ -425,5 +427,64 @@ private enum StatusBarLogicTests {
         assert(resolvedResetCreditCount(overview: 2, probed: nil) == 2)
         assert(resolvedResetCreditCount(overview: 2, probed: 0) == 0)
         assert(resolvedResetCreditCount(overview: -5, probed: nil) == 0)
+    }
+}
+
+extension StatusBarLogicTests {
+    static func resetTests() {
+        let custom = ColorLimits(amber: 15, green: 40)
+        assert(quotaTone(for: 14.99, limits: custom) == .red)
+        assert(quotaTone(for: 15, limits: custom) == .amber)
+        assert(quotaTone(for: 40, limits: custom) == .green)
+        assert(ColorLimits(amber: 55, green: 10).green == 56)
+        assert(QuotaTotal.usable(10, withholding: 16) == 0)
+        assert(QuotaTotal.usable(nil, withholding: 16) == nil)
+        let usable = QuotaTotal([84,100,100], withheldCapacity: 16)
+        assert(usable.fill == 100 && usable.text == "284%")
+        assert(QuotaTotal([0,42,100], withheldCapacity: 16).fill == 50)
+        let full = QuotaTotal([100, 100, 100])
+        assert(full.text == "300%" && full.fill == 100)
+        let half = QuotaTotal([0, 50, 100])
+        assert(half.text == "150%" && half.fill == 50)
+        assert(QuotaTotal([nil, 15, 98]).text == "113%")
+        assert(QuotaTotal([nil, .nan, -1, 101]).fill == nil)
+        func a(_ h: Double?, _ w: Double?, _ id: String = "a") -> QuotaSample {
+            QuotaSample(id: id, fiveHour: h, weekly: w)
+        }
+        var tracker = ResetTracker()
+        assert(tracker.update([a(100, 100)]) == nil)
+        assert(tracker.update([a(99.99, 90)]) == nil)
+        assert(tracker.update([a(nil, 99)]) == nil)
+        assert(tracker.update([a(100, 99)]) == .fiveHour)
+        assert(tracker.update([a(100, 100)]) == .weekly)
+        assert(tracker.update([a(100, 100)]) == nil)
+        assert(tracker.update([a(0, 0), a(40, 20, "b")]) == nil)
+        assert(tracker.update([a(40, 20, "b"), a(100, 100)]) == .weekly)
+        assert(tracker.update([a(80, 90), a(50, 40, "b")]) == nil)
+        assert(tracker.update([a(100, 90), a(50, 100, "b")]) == .multiple)
+        assert(tracker.update([a(50, 100), a(50, 100, "b")]) == .weekly)
+        assert(tracker.update([a(100, 100), a(100, 100, "b")]) == .multiple)
+        assert(tracker.update([a(20, 20)]) == nil)
+        assert(tracker.update([]) == nil)
+        assert(tracker.update([a(100, 100)]) == nil)
+    }
+}
+
+extension StatusBarLogicTests {
+    static func countdownTests() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = now.addingTimeInterval(61)
+        let later = now.addingTimeInterval(3600)
+        let readings: [(Double?, Date?)] = [(46, later), (0, first), (0, later)]
+        let counter = FiveHourCountdown(readings, now: now)
+        assert(counter?.text == "2m" && counter?.nextChange == now.addingTimeInterval(1))
+        assert(FiveHourCountdown(readings, now: now.addingTimeInterval(1))?.text == "1m")
+        assert(FiveHourCountdown(readings, now: first)?.minutes == 59)
+        assert(FiveHourCountdown([(0, first), (0, later)], now: now) == nil)
+        assert(FiveHourCountdown([(10, first), (0.01, later)], now: now) == nil)
+        assert(FiveHourCountdown([(10, first), (nil, later)], now: now) == nil)
+        assert(FiveHourCountdown([(10, now), (0, nil)], now: now) == nil)
+        assert(FiveHourCountdown([(100, first), (0, later)], now: now)?.minutes == 60)
+        assert(FiveHourCountdown([(10, first), (0, later)], now: now)?.minutes == 2)
     }
 }

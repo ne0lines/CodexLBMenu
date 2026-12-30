@@ -13,6 +13,7 @@ enum RoutingBadgeTone {
 }
 
 enum AccountStatusTone {
+    case neutral
     case green
     case amber
     case red
@@ -24,9 +25,12 @@ struct AccountStatusPresentation {
     let canToggle: Bool
 }
 
-func accountStatusPresentation(_ value: String) -> AccountStatusPresentation {
+func accountStatusPresentation(_ value: String, isCurrent: Bool = true) -> AccountStatusPresentation {
     switch value {
     case "active":
+        if !isCurrent {
+            return AccountStatusPresentation(label: "Sleeping", tone: .neutral, canToggle: true)
+        }
         return AccountStatusPresentation(label: "Active", tone: .green, canToggle: true)
     case "paused":
         return AccountStatusPresentation(label: "Paused", tone: .amber, canToggle: true)
@@ -73,11 +77,21 @@ func routingBadgePresentation(_ value: String) -> RoutingBadgePresentation {
     }
 }
 
-func quotaTone(for percent: Double) -> QuotaTone {
-    if percent >= 70 {
+struct ColorLimits {
+    let amber: Int
+    let green: Int
+
+    init(amber: Int = 30, green: Int = 70) {
+        self.amber = min(99, max(0, amber))
+        self.green = min(100, max(self.amber + 1, green))
+    }
+}
+
+func quotaTone(for percent: Double, limits: ColorLimits = ColorLimits()) -> QuotaTone {
+    if percent >= Double(limits.green) {
         return .green
     }
-    if percent >= 30 {
+    if percent >= Double(limits.amber) {
         return .amber
     }
     return .red
@@ -399,7 +413,7 @@ enum StatusBarColorMode: String, CaseIterable {
     case full
     /// Only the usage bar is colored; all text (including the `!`) keeps the default menu-bar color.
     case meterOnly
-    /// Plain text; only the `!` and quota below 30% are red.
+    /// Plain text; only the `!` and quota below the amber threshold are red.
     case warningsOnly
     /// Plain text everywhere, including the `!`.
     case off
@@ -481,14 +495,10 @@ struct StatusBarItems: Equatable {
     var secondary = true
 }
 
-/// Usage bar shapes. `.combined*` stack one rounded bar per shown window (5h, Weekly), with
-/// `.combinedPercent` adding the first window's percent beside them. `.accounts*` draw one bar per
-/// counted account with the percent beside it, optionally with the email prefix above each bar
-/// (the same name + percent + bar layout as the account cards).
+/// Combined shows one horizontal meter per window. Account styles show separate accounts.
 enum MeterStyle: String, CaseIterable {
     /// Raw values are persisted in the preferences; they stay put across renames.
     case combined = "pill"
-    case combinedPercent = "pillPercent"
     case accounts
     case accountsLabeled
 
@@ -496,8 +506,6 @@ enum MeterStyle: String, CaseIterable {
         switch self {
         case .combined:
             return "Combined"
-        case .combinedPercent:
-            return "Combined + Percent"
         case .accounts:
             return "Accounts"
         case .accountsLabeled:
@@ -511,7 +519,7 @@ struct AccountQuotaKey {
     let status: String
     let label: String?
     let accountId: String?
-    /// Remaining percent per window in draw order (5h first). `remaining` is the tightest of them:
+    /// Remaining percent per window in draw order (Weekly first). `remaining` is the tightest of them:
     /// that is what decides whether the account can serve right now, so it drives the percent, the
     /// color and the sort — an account with a full 5h window but an exhausted weekly reads as 0%.
     let windows: [Double?]
@@ -1121,4 +1129,98 @@ func staleDataLabel(lastSuccess: Date?, now: Date = Date()) -> String {
         return "Offline · data from just now"
     }
     return "Offline · data from \(elapsedTime(since: lastSuccess, now: now)) ago"
+}
+
+/// One connected account contributes up to 100 percentage points per window.
+struct QuotaTotal {
+    let remaining: Double
+    let reported: Int
+    let connected: Int
+
+    let capacity: Int
+
+    static func usable(_ raw: Double?, withholding: Int) -> Double? {
+        guard let raw, (0...100).contains(raw) else { return nil }
+        return max(0, raw - Double(withholding))
+    }
+
+    init(_ values: [Double?], withheldCapacity: Int = 0) {
+        let known = values.compactMap { $0 }.filter { (0...100).contains($0) }
+        remaining = known.reduce(0, +)
+        capacity = known.count * 100 - withheldCapacity
+        reported = known.count
+        connected = values.count
+    }
+
+    var fill: Double? { capacity <= 0 ? nil : remaining * 100 / Double(capacity) }
+    var text: String { reported == 0 ? "—" : "\(Int(remaining.rounded()))%" }
+    var detail: String {
+        reported == connected ? "\(text) of \(capacity)%" : "\(text) (\(reported)/\(connected) reporting)"
+    }
+}
+
+enum ResetEvent: String, CaseIterable {
+    case fiveHour, weekly, multiple
+    var title: String {
+        switch self {
+        case .fiveHour: return "5h reset"
+        case .weekly: return "Weekly reset"
+        case .multiple: return "Multiple accounts"
+        }
+    }
+}
+
+struct QuotaSample {
+    let id: String
+    let fiveHour: Double?
+    let weekly: Double?
+}
+
+struct ResetTracker {
+    private var last: [String: QuotaSample] = [:]
+
+    mutating func update(_ samples: [QuotaSample]) -> ResetEvent? {
+        var next: [String: QuotaSample] = [:]
+        var changed = Set<String>()
+        var events = Set<ResetEvent>()
+        for sample in samples {
+            let previous = last[sample.id]
+            func observe(_ value: Double?, _ old: Double?, _ event: ResetEvent) -> Double? {
+                // A missing reading between expiry and the next usage poll is not a reset.
+                guard let value, (0...100).contains(value) else { return old }
+                if let old, old < 100, value == 100 {
+                    changed.insert(sample.id)
+                    events.insert(event)
+                }
+                return value
+            }
+            next[sample.id] = QuotaSample(id: sample.id,
+                fiveHour: observe(sample.fiveHour, previous?.fiveHour, .fiveHour),
+                weekly: observe(sample.weekly, previous?.weekly, .weekly))
+        }
+        last = next
+        if changed.count > 1 { return .multiple }
+        if events.contains(.weekly) { return .weekly }
+        return events.first
+    }
+}
+
+struct FiveHourCountdown {
+    let minutes: Int
+    let nextChange: Date
+    var text: String { "\(minutes)m" }
+
+    init?(_ readings: [(remaining: Double?, reset: Date?)], now: Date = Date()) {
+        // Unknown quota must not be interpreted as an exhausted account.
+        guard readings.allSatisfy({ $0.remaining.map { (0...100).contains($0) } == true }),
+              readings.filter({ ($0.remaining ?? 0) > 0 }).count == 1 else { return nil }
+        let resets = readings.compactMap { reading -> Date? in
+            guard let remaining = reading.remaining, remaining < 100,
+                  let reset = reading.reset, reset > now, reset.timeIntervalSince(now) <= 5 * 3600 else { return nil }
+            return reset
+        }
+        guard let nearest = resets.min() else { return nil }
+        minutes = Int(ceil(nearest.timeIntervalSince(now) / 60))
+        nextChange = nearest.addingTimeInterval(-Double(minutes - 1) * 60)
+    }
 }

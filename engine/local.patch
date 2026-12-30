@@ -1,0 +1,1143 @@
+--- a/app/core/balancer/logic.py
++++ b/app/core/balancer/logic.py
+@@ -140,6 +140,9 @@
+     leased_tokens: float = 0.0
+     routing_policy: str = ROUTING_POLICY_NORMAL
+     ignore_standard_quota: bool = False
++    # Keep measured long-window usage separate from temporary in-flight pressure.
++    measured_secondary_used_percent: float | None = None
++    secondary_window_minutes: int | None = None
+ 
+ 
+ @dataclass
+@@ -264,6 +267,82 @@
+     secondary_used = _priority_secondary_used(state, primary_used)
+     last_selected = state.last_selected_at or 0.0
+     return primary_used, secondary_used, last_selected, state.account_id
++
++
++def routing_policy_rank(policy: str | None) -> int:
++    if policy == ROUTING_POLICY_BURN_FIRST:
++        return 0
++    if policy == ROUTING_POLICY_PRESERVE:
++        return 2
++    return 1
++
++
++def rotation_key(policy: str | None, reset: int | None, account_id: str, now: float) -> tuple[int, float, str]:
++    return routing_policy_rank(policy), reset if reset is not None and reset > now else math.inf, account_id
++
++
++def _weekly_pace_risk(state: AccountState, now: float) -> bool:
++    # Only protect a known weekly window when it is both low and ahead of
++    # linear consumption. A nearly finished week can still be drained.
++    if state.limit_scoped_usage or state.secondary_window_minutes not in (None, SECONDS_PER_WEEK // 60):
++        return False
++    used = state.measured_secondary_used_percent
++    if used is None:
++        used = state.secondary_used_percent
++    reset = state.secondary_reset_at
++    if used is None or used < DRAIN_SECONDARY_THRESHOLD_PCT or reset is None:
++        return False
++    left = reset - now
++    return 0 < left <= SECONDS_PER_WEEK and (100.0 - used) * SECONDS_PER_WEEK < 100.0 * left
++
++
++WEEKLY_BALANCE_GAP_PCT = 10.0
++
++
++def weekly_reading(used, reset, minutes, now):
++    if minutes not in (None, SECONDS_PER_WEEK // 60) or reset is None or not 0 < reset - now <= SECONDS_PER_WEEK:
++        return None
++    return used if used is not None and 0 <= used <= 100 else None
++
++
++def state_weekly_usage(state: AccountState, now: float) -> float | None:
++    if state.limit_scoped_usage:
++        return None
++    used = state.measured_secondary_used_percent
++    return weekly_reading(used if used is not None else state.secondary_used_percent,
++                          state.secondary_reset_at, state.secondary_window_minutes, now)
++
++
++def warmup_usage(entries, now):
++    return {key: weekly_reading(row.used_percent, row.reset_at, row.window_minutes, now)
++            for key, row in entries.items() if row is not None}
++
++
++def weekly_ranks(usage: dict[str, float | None]) -> dict[str, int]:
++    # Promote low-use groups until the remaining spread fits the normal policy band.
++    known = {key: value for key, value in usage.items() if value is not None}
++    highest = max(known.values(), default=0)
++    levels = sorted({v for v in known.values() if highest > v + WEEKLY_BALANCE_GAP_PCT})
++    priority = {v: i - len(levels) for i, v in enumerate(levels)}
++    return {key: priority.get(known.get(key), 0) for key in usage}
++
++
++def warmup_ranks(policies, usage):
++    levels = weekly_ranks({key: usage.get(key) for key in policies})
++    return {key: 3 * levels[key] + routing_policy_rank(policy) for key, policy in policies.items()}
++
++
++def _weekly_candidates(available: list[AccountState], now: float) -> list[AccountState]:
++    usage = {s.account_id: state_weekly_usage(s, now) for s in available}
++    ranks = weekly_ranks(usage)
++    best = min(ranks.values())
++    return [s for s in available if ranks[s.account_id] == best]
++
++
++def _primary_drain_key(state: AccountState, now: float) -> tuple[bool, float, int, str]:
++    reset = state.primary_reset_at
++    deadline = reset if reset is not None and reset > now else math.inf
++    return _weekly_pace_risk(state, now), deadline, routing_policy_rank(state.routing_policy), state.account_id
+ 
+ 
+ def _routing_policy(state: AccountState) -> str:
+@@ -708,11 +787,19 @@
+         return SelectionResult(selected, None)
+ 
+     if routing_strategy == "sequential_drain":
+-        selected = min(available, key=_sequential_drain_sort_key)
++        selected = min(available, key=lambda s: (routing_policy_rank(s.routing_policy), _sequential_drain_sort_key(s)))
+         return SelectionResult(selected, None)
+ 
+     if routing_strategy == "reset_drain":
+-        selected = min(available, key=lambda state: _reset_drain_sort_key(state, current))
++        if prefer_earlier_reset_window == "primary":
++            # Warmup uses its own queue and policy tie-break.
++            if traffic_class == TRAFFIC_CLASS_FOREGROUND:
++                available = _weekly_candidates(available, current)
++            selected = min(available, key=lambda s: _primary_drain_key(s, current))
++        else:
++            selected = min(
++                available, key=lambda s: (routing_policy_rank(s.routing_policy), _reset_drain_sort_key(s, current)),
++            )
+         return SelectionResult(selected, None)
+ 
+     healthy = [s for s in available if s.health_tier == HEALTH_TIER_HEALTHY]
+--- a/app/core/usage/models.py
++++ b/app/core/usage/models.py
+@@ -44,6 +44,9 @@
+ class UsagePayload(BaseModel):
+     model_config = ConfigDict(extra="ignore")
+ 
++    account_id: str | None = None
++    user_id: str | None = None
++
+     plan_type: str | None = None
+     workspace_id: str | None = None
+     workspace_label: str | None = None
+--- a/app/core/usage/refresh_scheduler.py
++++ b/app/core/usage/refresh_scheduler.py
+@@ -143,10 +143,21 @@
+ 
+ 
+ @dataclass(slots=True)
++class _WarmupCycle:
++    started: dict[str, datetime] = field(default_factory=dict)
++    previous_plans: dict[str, str | None] = field(default_factory=dict)
++    before_primary: dict[str, UsageHistory] = field(default_factory=dict)
++    after_primary: dict[str, UsageHistory] = field(default_factory=dict)
++    before_secondary: dict[str, UsageHistory] = field(default_factory=dict)
++    after_secondary: dict[str, UsageHistory] = field(default_factory=dict)
++
++
++@dataclass(slots=True)
+ class UsageRefreshScheduler:
+     interval_seconds: int
+     enabled: bool
+     _next_account_index: int = 0
++    _warmup_cycle: _WarmupCycle = field(default_factory=_WarmupCycle, init=False)
+     _task: asyncio.Task[None] | None = None
+     _stop: asyncio.Event = field(default_factory=asyncio.Event)
+     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+@@ -194,6 +205,9 @@
+                     usage_repo = UsageRepository(session)
+                     accounts_repo = AccountsRepository(session)
+                     accounts = _ordered_usage_refresh_accounts(await accounts_repo.list_accounts())
++                    if self._next_account_index == 0:
++                        self._warmup_cycle = _WarmupCycle()
++                    cycle = self._warmup_cycle
+                     selected_account, cycle_complete = self._select_next_account(accounts)
+                     if selected_account is not None:
+                         selected_account_ids = [selected_account.id]
+@@ -225,7 +239,6 @@
+                     async with get_background_session() as session:
+                         usage_repo = UsageRepository(session)
+                         accounts_repo = AccountsRepository(session)
+-                        settings_repo = SettingsRepository(session)
+                         after_primary = await usage_repo.latest_by_account(
+                             window="primary",
+                             account_ids=selected_account_ids,
+@@ -238,7 +251,6 @@
+                             window="monthly",
+                             account_ids=selected_account_ids,
+                         )
+-                        dashboard_settings = await settings_repo.get_or_create()
+                         refreshed_accounts = await accounts_repo.list_accounts(refresh_existing=True)
+                         refreshed_selected_accounts = [
+                             account for account in refreshed_accounts if account.id == selected_account.id
+@@ -262,6 +274,32 @@
+                             accounts=refreshed_selected_accounts,
+                             monthly_reset_evidence=monthly_reset_evidence,
+                         )
++                    # Refreshes are sliced by account. Compete for one slot only
++                    # after every slice has had a chance to report a reset.
++                    cycle.started[selected_account.id] = refresh_started_at
++                    cycle.previous_plans.update(previous_plan_types)
++                    cycle.before_primary.update(before_primary)
++                    cycle.after_primary.update(after_primary)
++                    cycle.before_secondary.update(_select_long_window_entries(
++                        accounts=refreshed_selected_accounts,
++                        monthly_entries=warmup_before_monthly,
++                        secondary_entries=before_secondary,
++                    ))
++                    cycle.after_secondary.update(_select_long_window_entries(
++                        accounts=refreshed_selected_accounts,
++                        monthly_entries=warmup_after_monthly,
++                        secondary_entries=after_secondary,
++                    ))
++                if cycle_complete and cycle.started:
++                    async with get_background_session() as session:
++                        dashboard_settings = await SettingsRepository(session).get_or_create()
++                        refreshed_accounts = await AccountsRepository(session).list_accounts(refresh_existing=True)
++                        detach_session_objects(session)
++                    cutoff = time.time() - 2 * self.interval_seconds
++                    candidates = [
++                        a for a in refreshed_accounts
++                        if a.id in cycle.started and naive_utc_to_epoch(cycle.started[a.id]) >= cutoff
++                    ]
+                     warmup_service = LimitWarmupService(
+                         cast(Any, _BackgroundLimitWarmupRepository()),
+                         cast(Any, _BackgroundRequestLogsRepository()),
+@@ -271,23 +309,15 @@
+                         ),
+                     )
+                     await warmup_service.run_after_usage_refresh(
+-                        accounts=refreshed_selected_accounts,
++                        accounts=candidates,
+                         stagger_accounts=refreshed_accounts,
+                         settings=dashboard_settings,
+-                        before_primary=before_primary,
+-                        before_secondary=_select_long_window_entries(
+-                            accounts=refreshed_selected_accounts,
+-                            monthly_entries=warmup_before_monthly,
+-                            secondary_entries=before_secondary,
+-                        ),
+-                        after_primary=after_primary,
+-                        after_secondary=_select_long_window_entries(
+-                            accounts=refreshed_selected_accounts,
+-                            monthly_entries=warmup_after_monthly,
+-                            secondary_entries=after_secondary,
+-                        ),
+-                        previous_plan_types=previous_plan_types,
+-                        refresh_started_at=refresh_started_at,
++                        before_primary=cycle.before_primary,
++                        before_secondary=cycle.before_secondary,
++                        after_primary=cycle.after_primary,
++                        after_secondary=cycle.after_secondary,
++                        previous_plan_types=cycle.previous_plans,
++                        refresh_started_by_account=cycle.started,
+                         usage_refresh_interval_seconds=self.interval_seconds,
+                     )
+                 if cycle_complete:
+--- a/app/modules/automations/service.py
++++ b/app/modules/automations/service.py
+@@ -1,4 +1,6 @@
+ from __future__ import annotations
++
++from app.modules import local_reserve
+ 
+ import asyncio
+ import logging
+@@ -1157,6 +1159,10 @@
+                     instructions="Automation ping",
+                     reasoning=ResponsesReasoning(effort=wire_reasoning_effort) if wire_reasoning_effort else None,
+                 )
++                if await local_reserve.blocked_until(account.id) is not None:
++                    last_error_code = local_reserve.CODE
++                    last_error_message = local_reserve.MESSAGE
++                    continue
+                 request_started_at = time.monotonic()
+                 compact_response = await asyncio.wait_for(
+                     core_compact_responses(
+--- /dev/null
++++ b/app/modules/limit_warmup/local_spacing.py
+@@ -0,0 +1,129 @@
++"""One persistent dispatch clock for the local codex-lb warmup entry points."""
++import asyncio
++from app.modules import local_reserve
++import sqlite3
++import time
++from contextlib import closing
++from pathlib import Path
++from app.core.config.settings import DEFAULT_HOME_DIR
++from datetime import datetime, timezone
++
++ROOT = DEFAULT_HOME_DIR
++PERIOD = 5 * 3600
++
++
++def _open():
++    path = ROOT / "warmup-spacing.sqlite"
++    if not path.exists():
++        path.touch(mode=0o600)
++    db = sqlite3.connect(path, timeout=3)
++    db.execute("CREATE TABLE IF NOT EXISTS sent(account TEXT PRIMARY KEY, ts REAL NOT NULL)")
++    db.execute("CREATE TABLE IF NOT EXISTS waiting(account TEXT PRIMARY KEY, kind TEXT, reset INTEGER, expires REAL)")
++    return db
++
++
++def _schedule(db, now):
++    with closing(sqlite3.connect((ROOT / "store.db").as_uri() + "?mode=ro", uri=True)) as source:
++        rows = source.execute("""
++            SELECT a.id, u.used_percent, u.reset_at
++            FROM accounts a LEFT JOIN usage_history u ON u.id=(
++                SELECT id FROM usage_history WHERE account_id=a.id AND window='primary'
++                ORDER BY recorded_at DESC, id DESC LIMIT 1)
++            WHERE a.limit_warmup_enabled AND a.status IN ('active','rate_limited','quota_exceeded')
++        """).fetchall()
++        starts = dict(db.execute("SELECT account, ts FROM sent"))
++        if not starts:
++            for key, stamp in source.execute("""SELECT account_id, max(requested_at)
++                    FROM request_logs WHERE request_kind='warmup' AND account_id IS NOT NULL
++                    GROUP BY account_id"""):
++                starts[key] = datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp()
++            db.executemany("INSERT INTO sent VALUES (?,?)", starts.items())
++    # Zero-usage reset timestamps can slide forward on every poll. Only a
++    # consumed window proves a later actual start than our local reservation.
++    enabled = set()
++    for key, used, reset in rows:
++        enabled.add(key)
++        if used and reset and reset <= now + PERIOD:
++            actual = reset - PERIOD
++            if actual > starts.get(key, 0):
++                starts[key] = actual
++                db.execute("INSERT OR REPLACE INTO sent VALUES (?,?)", (key, actual))
++    next_slot = max(starts.values(), default=0) + PERIOD / max(1, len(enabled))
++    return enabled, starts, next_slot
++
++
++def _warmup_round(ranks, starts, now, refresh_interval):
++    # During a policy change the old five-hour windows may be out of order.
++    # Finish a partial round before warming its first tier a second time.
++    if not ranks:
++        return set(), set()
++    first = min(ranks.values())
++    anchor = max(starts.get(key, 0) for key in ranks if ranks[key] == first)
++    if not anchor or max(starts.get(key, 0) for key in ranks) + PERIOD <= now:
++        return set(), set()
++    pending = {key for key in ranks if starts.get(key, 0) < anchor}
++    # Allow a still-running intermediate tier one refresh to report reset.
++    # Foreground traffic is never held for this one-time realignment.
++    waiting_rank = min((
++        ranks[key] for key in pending
++        if key in starts and now < starts[key] + PERIOD + refresh_interval
++    ), default=None)
++    held = {key for key in pending if waiting_rank is not None and ranks[key] > waiting_rank}
++    return pending, held
++
++
++def _gate(account=None, candidate=None, *, traffic=False, ranks=None, refresh_interval=0, defer=False):
++    with closing(_open()) as db, db:
++        db.execute("BEGIN IMMEDIATE")
++        now = time.time()
++        enabled, starts, next_slot = _schedule(db, now)
++        if ranks is not None:
++            return _warmup_round(ranks, starts, now, refresh_interval)
++        if account is None:
++            return {key: next_slot for key in enabled
++                    if starts.get(key, 0) + PERIOD <= now < next_slot}
++        own = starts.get(account)
++        if traffic and (account not in enabled or (own is not None and now < own + PERIOD)):
++            return None
++        if defer or now < next_slot or (own is not None and now < own + PERIOD):
++            if traffic:
++                return next_slot
++            # A reset is only observable once. Keep its evidence for later refreshes.
++            if candidate and (own is None or own + PERIOD < candidate.reset_at):
++                db.execute("INSERT OR IGNORE INTO waiting VALUES (?,?,?,?)",
++                           (account, candidate.window, candidate.reset_at, min(now + PERIOD, candidate.reset_at)))
++            return False
++        db.execute("INSERT OR REPLACE INTO sent VALUES (?,?)", (account, now))
++        db.execute("DELETE FROM waiting WHERE account=?", (account,))
++        return None if traffic else True
++
++
++async def warmup_round(ranks, refresh_interval):
++    return await asyncio.to_thread(_gate, ranks=ranks, refresh_interval=refresh_interval)
++
++
++async def reserve(account, candidate=None, *, defer=False):
++    if await local_reserve.blocked_until(account) is not None:
++        return False
++    return await asyncio.to_thread(_gate, account, candidate, defer=defer)
++
++
++def _pending(account):
++    with closing(_open()) as db, db:
++        row = db.execute("SELECT kind, reset, expires FROM waiting WHERE account=?", (account,)).fetchone()
++        if row and row[2] > time.time():
++            return row[:2]
++        if row:
++            db.execute("DELETE FROM waiting WHERE account=? AND expires<=?", (account, time.time()))
++        return None
++
++
++async def pending(account):
++    return await asyncio.to_thread(_pending, account)
++
++async def delays():
++    return await asyncio.to_thread(_gate)
++
++
++async def admit(account):
++    return await asyncio.to_thread(_gate, account, traffic=True)
+--- a/app/modules/limit_warmup/service.py
++++ b/app/modules/limit_warmup/service.py
+@@ -1,4 +1,8 @@
+ from __future__ import annotations
++
++from app.modules import local_reserve
++
++from app.modules.limit_warmup import local_spacing
+ 
+ import asyncio
+ import logging
+@@ -10,6 +14,7 @@
+ 
+ from app.core import usage as usage_core
+ from app.core.auth.refresh import RefreshError
++from app.core.balancer.logic import rotation_key, warmup_ranks, warmup_usage
+ from app.core.clients.proxy import UpstreamProxyRouteTrace, override_stream_timeouts, stream_responses
+ from app.core.crypto import TokenEncryptor
+ from app.core.openai.model_registry import get_model_registry
+@@ -204,6 +209,11 @@
+                 upstream_proxy_fail_closed_reason=exc.reason,
+             )
+ 
++        if await local_reserve.blocked_until(fresh_account.id) is not None:
++            return LimitWarmupSendResult(
++                request_id=request_id, success=False, latency_ms=_elapsed_ms(started),
++                error_code=local_reserve.CODE, error_message=local_reserve.MESSAGE,
++            )
+         payload = ResponsesRequest.model_validate(
+             {
+                 "model": model,
+@@ -344,6 +354,7 @@
+         after_secondary: dict[str, UsageHistory],
+         previous_plan_types: dict[str, str | None] | None = None,
+         refresh_started_at: datetime | None = None,
++        refresh_started_by_account: dict[str, datetime] | None = None,
+         usage_refresh_interval_seconds: int = _STAGGER_SLOT_GRACE_SECONDS,
+     ) -> None:
+         if not settings.limit_warmup_enabled:
+@@ -367,13 +378,29 @@
+         ]
+         now = utcnow()
+ 
+-        for account in accounts:
++        now_epoch = naive_utc_to_epoch(now)
++        ranks = warmup_ranks(
++            {a.id: getattr(a, "routing_policy", None) for a in staggered_accounts},
++            warmup_usage(after_secondary, now_epoch),
++        )
++        pending_accounts, held = await local_spacing.warmup_round(ranks, usage_refresh_interval_seconds)
++
++        def warmup_order(account: Account) -> tuple[bool, int, float, str]:
++            policy = getattr(account, "routing_policy", None)
++            reset = getattr(after_primary.get(account.id), "reset_at", None)
++            rank, deadline, key = rotation_key(policy, reset, account.id, now_epoch)
++            return account.id not in pending_accounts, ranks.get(key, rank), deadline, key
++
++        default_start = refresh_started_at
++        for account in sorted(accounts, key=warmup_order):
++            refresh_started_at = (refresh_started_by_account or {}).get(account.id, default_start)
+             if not _account_is_safe_candidate(account):
+                 continue
+             if not account.limit_warmup_enabled:
+                 continue
+             latest_attempt = latest_attempts.get(account.id)
+ 
++            deferred = await local_spacing.pending(account.id)
+             windows_to_evaluate = list(selected_windows)
+             if settings.limit_warmup_staggered_idle_enabled and "primary" not in windows_to_evaluate:
+                 windows_to_evaluate.append("primary")
+@@ -412,6 +439,24 @@
+                         usage_refresh_interval_seconds=usage_refresh_interval_seconds,
+                         idle_threshold_percent=settings.limit_warmup_idle_threshold_percent,
+                     )
++                if candidate is None and deferred:
++                    kind, reset = deferred
++                    target = {"primary_idle": "primary", "monthly": "secondary"}.get(kind, kind)
++                    entry = _effective_usage_entry(account.id, window=window, primary=after_primary,
++                                                   secondary=after_secondary)
++                    if (target == window and entry and entry.reset_at
++                            # An unused five-hour window can move forward on every poll.
++                            and (abs(entry.reset_at - reset) <= _RESET_AT_JITTER_TOLERANCE_SECONDS
++                                 or (window == "primary" and entry.used_percent == 0
++                                     and reset < entry.reset_at <= naive_utc_to_epoch(now) + _ROLLING_WINDOW_SECONDS + 5))
++                            and (refresh_started_at is None or entry.recorded_at >= refresh_started_at)
++                            and entry.used_percent < 100
++                            and (settings.limit_warmup_min_available_percent >= 100
++                                 or 100 - entry.used_percent >= settings.limit_warmup_min_available_percent)
++                            and (kind != "primary_idle" or (settings.limit_warmup_staggered_idle_enabled
++                                 and entry.used_percent <= settings.limit_warmup_idle_threshold_percent))
++                            and (kind == "primary_idle" or window in selected_windows)):
++                        candidate = _WarmupCandidate(reset_at=entry.reset_at, window=kind)
+                 if candidate is None:
+                     continue
+                 if candidate.window == _IDLE_PRIMARY_WINDOW and _in_cooldown(
+@@ -441,6 +486,8 @@
+                         latest_attempts[account.id] = completed or skipped
+                     continue
+ 
++                if not await local_spacing.reserve(account.id, candidate, defer=account.id in held):
++                    continue
+                 attempt = await self._warmup_repo.try_create_attempt(
+                     account_id=account.id,
+                     window=candidate.window,
+@@ -464,6 +511,7 @@
+                     name=f"limit-warmup:{attempt.id}",
+                 )
+                 send_tasks[send_task] = attempt
++                break
+ 
+         pending_send_tasks = set(send_tasks)
+         try:
+@@ -805,6 +853,17 @@
+         return None
+ 
+     window_seconds = _rolling_window_seconds(after)
++    # The persistent gate already spaces five-hour starts. An additional
++    # ID-based offset can permanently exclude idle accounts with sliding resets.
++    if window_seconds == local_spacing.PERIOD:
++        if not naive_utc_to_epoch(now) < after.reset_at <= naive_utc_to_epoch(now) + window_seconds:
++            return None
++        if not _usage_entry_refreshed_for_cycle(
++            after, refresh_started_at=refresh_started_at, cycle_end=after.reset_at, window_seconds=window_seconds,
++        ):
++            return None
++        return _WarmupCandidate(reset_at=after.reset_at, window=_IDLE_PRIMARY_WINDOW)
++
+     due = _staggered_idle_due(
+         account.id,
+         [candidate.id for candidate in accounts],
+--- /dev/null
++++ b/app/modules/local_reserve.py
+@@ -0,0 +1,88 @@
++"""Local admission rule for one account. Only the standard five-hour window applies."""
++import asyncio
++import hashlib
++import sqlite3
++import time
++from contextlib import closing
++from datetime import datetime, timezone
++from pydantic import BaseModel, ConfigDict, Field, model_validator
++from app.core.config.settings import DEFAULT_HOME_DIR
++
++STORE = DEFAULT_HOME_DIR / "store.db"
++# Stable local ID, independent of dashboard alias and routing policy.
++DEFAULT_DIGEST = "0" * 64  # No owner until selected in Settings.
++SELECTION = STORE.with_name("main-account.json")
++
++
++class Limits(BaseModel):
++    model_config = ConfigDict(frozen=True, strict=True)
++    reserve: int = Field(default=10, ge=0, le=99)
++    buffer: int = Field(default=6, ge=0, le=99)
++
++    @model_validator(mode="after")
++    def validate_limit(self):
++        if self.reserve + self.buffer >= 100:
++            raise ValueError("Reserve and safety margin must total less than 100%")
++        return self
++
++
++class Policy(Limits):
++    digest: str = Field(default=DEFAULT_DIGEST, pattern=r"^[0-9a-f]{64}$")
++
++
++def load_selection():
++    try:
++        return Policy.model_validate_json(SELECTION.read_bytes())
++    except FileNotFoundError:
++        return Policy()
++
++
++policy = load_selection()
++MAX_AGE = 90
++MESSAGE = "Five-hour quota reserve protected or fresh usage unavailable."
++CODE = "five_hour_reserve"
++
++
++def protected(account_id: str) -> bool:
++    return hashlib.sha256(account_id.encode()).hexdigest() == policy.digest
++
++
++def _blocked_until(account_id: str, stop_at: int) -> int | None:
++    now = time.time()
++    retry = int(now) + 60
++    try:
++        with closing(sqlite3.connect(STORE.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
++            db.execute("BEGIN")
++            row = db.execute("""
++                SELECT used_percent, reset_at, recorded_at, window_minutes
++                FROM usage_history WHERE account_id=? AND window='primary'
++                ORDER BY recorded_at DESC, id DESC LIMIT 1
++            """, (account_id,)).fetchone()
++            if row is None:
++                return retry
++            used, reset, stamp, minutes = row
++            recorded = datetime.fromisoformat(stamp)
++            if recorded.tzinfo is None:
++                recorded = recorded.replace(tzinfo=timezone.utc)
++            if (minutes != 300 or not 0 <= used <= 100 or not now < reset <= now + 18005
++                    or not -5 <= now - recorded.timestamp() <= MAX_AGE):
++                return retry
++            # A late lower reading cannot reopen a window already over the limit.
++            hit = db.execute("""
++                SELECT 1 FROM usage_history
++                WHERE account_id=? AND window='primary' AND window_minutes=300
++                  AND recorded_at >= datetime(?, 'unixepoch') AND reset_at BETWEEN ? AND ?
++                  AND used_percent >= ? LIMIT 1
++            """, (account_id, reset - 18005, reset - 5, reset + 5, stop_at)).fetchone()
++            if used >= stop_at or hit:
++                return int(reset)
++            return None
++    except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
++        return retry
++
++
++async def blocked_until(account_id: str) -> int | None:
++    selected = policy
++    if hashlib.sha256(account_id.encode()).hexdigest() != selected.digest:
++        return None
++    return await asyncio.to_thread(_blocked_until, account_id, 100 - selected.reserve - selected.buffer)
+--- a/app/modules/proxy/_load_balancer/sticky_selection.py
++++ b/app/modules/proxy/_load_balancer/sticky_selection.py
+@@ -74,6 +74,7 @@
+     error_code: str | None
+     ignore_standard_quota_account_ids: frozenset[str]
+     routing_policy_override: str | None
++    rotation_blocked_ids: frozenset[str]
+ 
+     @property
+     def effective_continuity_owner_candidates(self) -> list[Account]: ...
+@@ -482,6 +483,11 @@
+                     error_message=_AMBIGUOUS_CONVERSATION_OWNER_MESSAGE,
+                     error_code=_AMBIGUOUS_CONVERSATION_OWNER_CODE,
+                 )
++            if not hard_sticky and selection_inputs.rotation_blocked_ids:
++                states = [s for s in states if s.account_id not in selection_inputs.rotation_blocked_ids]
++                if not states:
++                    # Caller supplies the precise retry time from the spacing gate.
++                    return StickySelectionOutcome(selection_inputs, None, None, None, None)
+             # Fair share is measured against the full candidate pool, before
+             # hard-sticky narrows selection to the owner account.
+             fair_share_candidate_ids = [state.account_id for state in states]
+@@ -1227,6 +1233,13 @@
+     persist_fallback = not preserve_existing_mapping_on_fallback
+     apply_sticky_secondary_budget_threshold = False
+ 
++    # Hard owners were resolved separately in run_sticky_selection_path.
++    # A process seed or a movable session hint cannot override drain order.
++    if routing_strategy in ("reset_drain", "sequential_drain"):
++        initial_preferred_account_id = None
++        if not preserve_existing_mapping_on_fallback:
++            existing = None
++
+     if not existing and initial_preferred_account_id is not None:
+         initial_preferred = next(
+             (state for state in states if state.account_id == initial_preferred_account_id),
+@@ -1730,13 +1743,10 @@
+         else (lambda state: _state_above_budget_threshold(state, budget_threshold_pct))
+     )
+     if routing_strategy in ("sequential_drain", "reset_drain", "single_account"):
+-        budget_safe_states = [
+-            state
+-            for state in state_list
+-            if state.routing_policy != ROUTING_POLICY_PRESERVE and not state_budget_threshold(state)
+-        ]
++        # Eligibility and policy must be evaluated together, including accounts
++        # near their limit and preserve accounts needed for failover.
+         return select_account(
+-            budget_safe_states or state_list,
++            state_list,
+             prefer_earlier_reset=prefer_earlier_reset,
+             prefer_earlier_reset_window=prefer_earlier_reset_window,
+             routing_strategy=routing_strategy,
+--- a/app/modules/proxy/_service/rate_limit.py
++++ b/app/modules/proxy/_service/rate_limit.py
+@@ -133,7 +133,9 @@
+             await self._refresh_usage(repos, accounts)
+             selected_accounts = _select_accounts_for_limits(accounts)
+             if not selected_accounts:
+-                return RateLimitStatusPayloadData(plan_type="guest")
++                return RateLimitStatusPayloadData(
++                    plan_type="guest", rate_limit=RateLimitStatusDetailsData(allowed=False, limit_reached=True)
++                )
+ 
+             account_map = {account.id: account for account in selected_accounts}
+             primary_rows_raw = await self._latest_usage_rows(repos, account_map, "primary")
+--- a/app/modules/proxy/_service/streaming/helpers.py
++++ b/app/modules/proxy/_service/streaming/helpers.py
+@@ -1,4 +1,7 @@
+ from __future__ import annotations
++
++from app.core.errors import openai_error
++from app.modules import local_reserve
+ 
+ import inspect
+ import json
+@@ -790,6 +793,10 @@
+     *,
+     operation: str,
+ ) -> ResolvedUpstreamRoute | None:
++    if await local_reserve.blocked_until(account.id) is not None:
++        raise ProxyResponseError(
++            429, openai_error(local_reserve.CODE, local_reserve.MESSAGE, error_type="rate_limit_error"),
++        )
+     # Outcomes (route / direct-egress None / fail-closed error) are cached
+     # verbatim, so a hit can never change the degradation path the resolver
+     # chose; errors re-raise with their original reason.
+--- a/app/modules/proxy/_service/warmup.py
++++ b/app/modules/proxy/_service/warmup.py
+@@ -1,4 +1,8 @@
+ from __future__ import annotations
++
++from app.modules import local_reserve
++
++from app.modules.limit_warmup import local_spacing
+ 
+ import asyncio
+ import logging
+@@ -12,6 +16,7 @@
+ 
+ import aiohttp
+ 
++from app.core.balancer.logic import rotation_key, warmup_ranks, warmup_usage
+ from app.core.auth.refresh import (
+     RefreshError,
+     is_transient_refresh_contention,
+@@ -183,6 +188,11 @@
+         async with proxy._repo_factory() as repos:
+             all_accounts = await repos.accounts.list_accounts()
+             latest_usage = await repos.usage.latest_by_account(window="primary")
++            weekly = await repos.usage.latest_by_account(window="secondary")
++            now = time.time()
++            all_accounts = sorted(all_accounts, key=lambda a: rotation_key(
++                a.routing_policy, getattr(latest_usage.get(a.id), "reset_at", None), a.id, now,
++            ))
+             target_accounts = self._resolve_warmup_target_accounts(
+                 [_snapshot_warmup_account(account) for account in all_accounts],
+                 api_key=api_key,
+@@ -231,6 +241,10 @@
+                 if account.id not in eligible_ids
+             )
+ 
++        # Stable sort retains the previous deadline order within each rank.
++        policies = {a.id: a.routing_policy for a in all_accounts}
++        ranks = warmup_ranks({a.id: policies[a.id] for a in accounts_to_submit}, warmup_usage(weekly, now))
++        accounts_to_submit = sorted(accounts_to_submit, key=lambda a: ranks[a.id])
+         dashboard_settings = await get_settings_cache().get()
+         configured_model = dashboard_settings.warmup_model
+         prohibit_fast_mode = dashboard_settings.prohibit_fast_mode
+@@ -250,6 +264,15 @@
+                     prohibit_fast_mode=prohibit_fast_mode,
+                 )
+ 
++        admitted = []
++        for account in accounts_to_submit:
++            if await local_reserve.blocked_until(account.id) is not None:
++                skipped.append(WarmupSkippedAccountData(account_id=account.id, reason=local_reserve.CODE))
++            elif await local_spacing.reserve(account.id):
++                admitted.append(account)
++            else:
++                skipped.append(WarmupSkippedAccountData(account_id=account.id, reason="warmup_spacing"))
++        accounts_to_submit = admitted
+         submission_results = await asyncio.gather(*(_submit_account_warmup(account) for account in accounts_to_submit))
+ 
+         for index, result in enumerate(submission_results):
+--- a/app/modules/proxy/api.py
++++ b/app/modules/proxy/api.py
+@@ -636,10 +636,10 @@
+ # Internal Responses host model used to invoke the built-in
+ # ``image_generation`` tool on the /v1/images/* routes. It is never echoed
+ # to clients (only the requested ``gpt-image-*`` value appears in public
+-# responses) and is fixed (issue #1340 / PRINCIPLES.md P2): it tracks the
+-# registry bootstrap catalog's stable ``gpt-5.5`` slug and changes only in
+-# lockstep with catalog maintenance.
+-_IMAGES_HOST_MODEL = "gpt-5.5"
++# responses). Local compatibility patch (2026-10-22): subscription catalogs
++# no longer offer GPT-5.5. GPT-6.1 Sol supports the image_generation tool;
++# public image-model selection and normal account routing remain separate.
++_IMAGES_HOST_MODEL = "gpt-6.1-sol"
+ 
+ # OpenAI error ``type`` -> HTTP status for the /v1/images/* non-streaming
+ # error path. The /v1/responses path has its own ``_status_for_error``
+@@ -1152,14 +1152,20 @@
+         service_tier_was_enforced=service_tier_was_enforced,
+     )
+ 
++    # Local Codex sends the complete history over HTTP. Keep server-side
++    # references owner-bound, but let independent turns use a new account.
++    standalone = not (
++        responses_payload.previous_response_id or responses_payload.conversation
++        or proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
++    )
+     response = await _stream_responses(
+         request,
+         responses_payload,
+         context,
+         api_key,
+-        codex_session_affinity=True,
++        codex_session_affinity=not standalone,
+         openai_cache_affinity=True,
+-        prefer_http_bridge=True,
++        prefer_http_bridge=not standalone,
+         api_key_policy_already_applied=True,
+         prohibit_fast_mode=prohibit_fast_mode,
+         # The Codex CLI consumes codex.* vendor events and the upstream's
+@@ -1200,6 +1206,12 @@
+     )
+     if denial is not None:
+         await websocket.send_denial_response(denial)
++        return
++    # Older, already running Codex clients negotiate HTTP fallback on 426.
++    if "codex" in websocket.headers.get("user-agent", "").lower() and not capability_header_values:
++        await websocket.send_denial_response(JSONResponse(
++            status_code=426, content={"detail": "Use HTTP streaming for Codex account failover"}
++        ))
+         return
+     client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(websocket.headers)
+     turn_state = proxy_affinity_module.ensure_downstream_turn_state(websocket.headers)
+@@ -6532,7 +6544,12 @@
+         if api_key is not None
+         else _attach_codex_usage_reset_credits(await context.service.get_rate_limit_payload(), request)
+     )
+-    return RateLimitStatusPayload.from_data(payload)
++    response = RateLimitStatusPayload.from_data(payload)
++    identity = getattr(request.state, "codex_usage_identity_payload", None)
++    if api_key is None and identity is not None:
++        response.account_id = identity.account_id
++        response.user_id = identity.user_id
++    return response
+ 
+ 
+ @usage_router.post(
+--- a/app/modules/proxy/load_balancer.py
++++ b/app/modules/proxy/load_balancer.py
+@@ -1,9 +1,12 @@
+ from __future__ import annotations
++
++from app.modules import local_reserve
+ 
+ import asyncio
+ import inspect
+ import json
+ import logging
++import math
+ import time
+ from collections.abc import Collection, Mapping
+ from dataclasses import dataclass, replace
+@@ -11,6 +14,7 @@
+ from typing import TYPE_CHECKING, Iterable
+ from uuid import uuid4
+ 
++from app.modules.limit_warmup import local_spacing
+ from app.core import usage as usage_core
+ from app.core.balancer import (
+     ERROR_BACKOFF_THRESHOLD,
+@@ -242,6 +246,7 @@
+     persist_standard_quota_status: bool = True
+     routing_policy_override: str | None = None
+     quota_admitted_catalog_omission_account_ids: frozenset[str] = frozenset()
++    rotation_blocked_ids: frozenset[str] = frozenset()
+ 
+     @property
+     def effective_continuity_owner_candidates(self) -> list[Account]:
+@@ -277,6 +282,40 @@
+ 
+ 
+ SelectionInputs = _SelectionInputs
++
++
++def _rotation_wait(deadline: float) -> AccountSelection:
++    retry = math.ceil(deadline)
++    stamp = datetime.fromtimestamp(retry, timezone.utc).isoformat()
++    return AccountSelection(account=None, error_code=USAGE_LIMIT_REACHED, resets_at=retry,
++                            error_message=f"Waiting for the next warmup slot. Retry at {stamp}.")
++
++
++async def _apply_local_reserve(
++    inputs: _SelectionInputs, required_account_id: str | None = None,
++) -> tuple[_SelectionInputs, int | None]:
++    for account in inputs.accounts:
++        deadline = await local_reserve.blocked_until(account.id)
++        if deadline is None:
++            continue
++        remaining = [a for a in inputs.accounts if a.id != account.id]
++        if required_account_id == account.id:
++            remaining = []
++        # Availability must never narrow the evidence used to resolve owners.
++        return replace(
++            inputs, accounts=remaining,
++            continuity_owner_candidates=inputs.effective_continuity_owner_candidates,
++            sticky_mutation_authority_account_ids=inputs.effective_sticky_mutation_authority_account_ids,
++            runtime_accounts=inputs.runtime_accounts or inputs.accounts,
++            error_code=inputs.error_code if remaining else USAGE_LIMIT_REACHED,
++            error_message=inputs.error_message if remaining else local_reserve.MESSAGE,
++        ), deadline
++    return inputs, None
++
++
++def _reserve_wait(deadline: int) -> AccountSelection:
++    return AccountSelection(account=None, error_code=USAGE_LIMIT_REACHED,
++                            error_message=local_reserve.MESSAGE, resets_at=deadline)
+ 
+ 
+ class LoadBalancer:
+@@ -338,12 +377,28 @@
+                 )
+                 if denial is not None:
+                     raise ApiKeyFairShareDenialError(denial)
+-            return self._acquire_account_lease_locked(
++            lease = self._acquire_account_lease_locked(
+                 account_id,
+                 kind=kind,
+                 estimated_tokens=estimated_tokens,
+                 api_key_id=api_key_id,
+             )
++
++        # A bridge can reuse an owner without going through select_account.
++        try:
++            if await local_reserve.blocked_until(account_id) is not None:
++                await self.release_account_lease(lease)
++                return None
++            settings = await get_settings_cache().get()
++            if (settings.limit_warmup_enabled and settings.routing_strategy == "reset_drain"
++                    and settings.prefer_earlier_reset_window == "primary"
++                    and await local_spacing.admit(account_id) is not None):
++                await self.release_account_lease(lease)
++                return None
++        except BaseException:
++            await self.release_account_lease(lease)
++            raise
++        return lease
+ 
+     async def account_pressure_snapshot(self, account_id: str) -> tuple[int, int, float]:
+         async with self._runtime_lock:
+@@ -572,9 +627,26 @@
+         excluded_ids = set(exclude_account_ids or ())
+         scoped_account_ids = None if account_ids is None else set(account_ids)
+         owner_restricted_selection = required_account_is_ownership_constraint or required_continuity_owner
++        # Prompt cache is a soft preference. Keep hard continuity and explicit owners.
++        if (
++            routing_strategy == "reset_drain"
++            and prefer_earlier_reset_window == "primary"
++            and sticky_kind == StickySessionKind.PROMPT_CACHE
++            and required_account_id is None
++            and legacy_sticky_key is None
++            and sticky_seed_key is None
++        ):
++            sticky_key = None
++            sticky_kind = None
+         sticky_selection_may_resolve_owner = sticky_key is not None and sticky_kind == StickySessionKind.CODEX_SESSION
+ 
++        timed_rotation = (routing_strategy == "reset_drain" and prefer_earlier_reset_window == "primary"
++                          and (await get_settings_cache().get()).limit_warmup_enabled)
++        delayed_until = None
++        reserve_until = None
++
+         async def load_selection_inputs() -> _SelectionInputs:
++            nonlocal delayed_until, reserve_until
+             selection_inputs = await self._load_selection_inputs(
+                 model=model,
+                 service_tier=service_tier,
+@@ -693,9 +765,26 @@
+                         error_message=error_message,
+                         error_code=error_code,
+                     )
++            selection_inputs, reserve_until = await _apply_local_reserve(selection_inputs, required_account_id)
++            # Filter soft choices only. Never transfer an owner's request to another account.
++            delayed_until = None
++            if timed_rotation and selection_inputs.accounts and not (required_account_id or require_unambiguous_account):
++                waits = await local_spacing.delays()
++                pool = selection_inputs.accounts
++                delayed_until = min((waits[a.id] for a in pool if a.id in waits), default=None)
++                if delayed_until is not None:
++                    if sticky_key or legacy_sticky_key:
++                        # Keep the full pool until the sticky path establishes ownership.
++                        selection_inputs = replace(selection_inputs, rotation_blocked_ids=frozenset(waits))
++                    else:
++                        selection_inputs = replace(selection_inputs, accounts=[a for a in pool if a.id not in waits])
+             return selection_inputs
+ 
+         selection_inputs = await load_selection_inputs()
++        if delayed_until is not None and not selection_inputs.accounts:
++            if reserve_until is not None and reserve_until < delayed_until:
++                return _reserve_wait(reserve_until)
++            return _rotation_wait(delayed_until)
+         caps = concurrency_caps or effective_account_concurrency_caps()
+         circuit_breaker_open = _is_upstream_circuit_breaker_open()
+         if circuit_breaker_open:
+@@ -809,6 +898,8 @@
+                 error_message=_AMBIGUOUS_CONVERSATION_OWNER_MESSAGE,
+                 error_code=_AMBIGUOUS_CONVERSATION_OWNER_CODE,
+             )
++        if not selection_inputs.accounts and reserve_until is not None:
++            return _reserve_wait(reserve_until)
+         # Transient routing errors are secondary to ownership ambiguity. An
+         # empty additional-quota pool cannot prove which account owns a
+         # conversation that was ambiguous before that filter ran.
+@@ -932,6 +1023,30 @@
+                     error_message=error_message,
+                     error_code=selection_error_code,
+                 )
++
++        if selected_snapshot is not None:
++            # The usage refresh may have completed while waiting for capacity.
++            try:
++                blocked = await local_reserve.blocked_until(selected_snapshot.id)
++                if blocked is not None:
++                    await self.release_account_lease(selected_lease)
++                    return _reserve_wait(blocked)
++                wait_until = await local_spacing.admit(selected_snapshot.id) if timed_rotation else None
++            except BaseException:
++                await self.release_account_lease(selected_lease)
++                raise
++            if wait_until is not None:
++                await self.release_account_lease(selected_lease)
++                return _rotation_wait(wait_until)
++        if (selected_snapshot is None and reserve_until is not None and not owner_restricted_selection
++                and selection_error_code in (None, USAGE_LIMIT_REACHED)
++                and (delayed_until is None or reserve_until < delayed_until)
++                and (selection_resets_at is None or reserve_until < selection_resets_at)):
++            return _reserve_wait(reserve_until)
++        if (selected_snapshot is None and delayed_until is not None
++                and selection_error_code in (None, USAGE_LIMIT_REACHED)
++                and (selection_resets_at is None or delayed_until < selection_resets_at)):
++            return _rotation_wait(delayed_until)
+ 
+         if selected_snapshot is None:
+             logger.warning(
+@@ -1389,6 +1504,9 @@
+             model=model,
+             account_ids=account_ids,
+         )
++        selection_inputs, reserve_until = await _apply_local_reserve(selection_inputs)
++        if reserve_until is not None and not selection_inputs.accounts:
++            return _reserve_wait(reserve_until)
+         if selection_inputs.error_code is not None and not selection_inputs.accounts:
+             return AccountSelection(
+                 account=None,
+@@ -2514,7 +2632,7 @@
+         credits_has=credits_has,
+         credits_unlimited=credits_unlimited,
+         credits_balance=credits_balance,
+-        infer_status_from_usage=False,
++        infer_status_from_usage=True,
+     )
+     if resetless_rate_limit_without_evidence and primary_used is None and status == AccountStatus.ACTIVE:
+         status = AccountStatus.RATE_LIMITED
+@@ -2567,6 +2685,8 @@
+         blocked_at=next_blocked_at,
+         cooldown_until=runtime.cooldown_until,
+         secondary_used_percent=effective_secondary_used_percent,
++        measured_secondary_used_percent=secondary_used,
++        secondary_window_minutes=getattr(effective_secondary_entry, "window_minutes", None),
+         secondary_reset_at=secondary_reset,
+         last_error_at=runtime.last_error_at,
+         last_selected_at=runtime.last_selected_at,
+--- a/app/modules/proxy/schemas.py
++++ b/app/modules/proxy/schemas.py
+@@ -125,6 +125,9 @@
+ 
+ class RateLimitStatusPayload(BaseModel):
+     model_config = ConfigDict(extra="ignore")
++
++    account_id: str | None = None
++    user_id: str | None = None
+ 
+     plan_type: str
+     rate_limit: RateLimitStatusDetails | None = None
+--- a/app/modules/quota_planner/logic.py
++++ b/app/modules/quota_planner/logic.py
+@@ -9,6 +9,7 @@
+ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+ 
+ from app.core.balancer import AccountState, RoutingCost, RoutingCostsByAccount
++from app.core.balancer.logic import state_weekly_usage, warmup_ranks
+ from app.db.models import AccountStatus
+ 
+ FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60
+@@ -201,9 +202,12 @@
+         for state in states
+         if state.primary_reset_at is not None and _is_active_window(state, current_ts)
+     ]
+-    for state in states:
+-        if not _is_warmup_candidate(state, current_ts):
+-            continue
++    states = [state for state in states if _is_warmup_candidate(state, current_ts)]
++    ranks = warmup_ranks(
++        {s.account_id: s.routing_policy for s in states},
++        {s.account_id: state_weekly_usage(s, current_ts) for s in states},
++    )
++    for state in sorted(states, key=lambda s: (ranks[s.account_id], s.account_id)):
+         window_seconds = _plannable_window_seconds(state)
+         if window_seconds is None:
+             continue
+@@ -269,7 +273,9 @@
+         )
+     if skipped_candidates and not actions:
+         return []
+-    actions.sort(key=lambda action: (-action.score, action.scheduled_at or current, action.account_id))
++    actions.sort(key=lambda action: (
++        ranks[action.account_id], -action.score, action.scheduled_at or current, action.account_id,
++    ))
+     return actions[: max(0, settings.max_warmups_per_day or 0)]
+ 
+ 
+--- a/app/modules/quota_planner/warmup.py
++++ b/app/modules/quota_planner/warmup.py
+@@ -1,4 +1,8 @@
+ from __future__ import annotations
++
++from app.modules import local_reserve
++
++from app.modules.limit_warmup import local_spacing
+ 
+ import asyncio
+ import logging
+@@ -108,6 +112,10 @@
+             model=resolved_model,
+             force_probe=force_probe,
+         )
++        if allowed and account is not None and await local_reserve.blocked_until(account.id) is not None:
++            allowed, reason = False, local_reserve.CODE
++        if allowed and account is not None and not await local_spacing.reserve(account.id):
++            allowed, reason = False, "warmup_spacing"
+         if not allowed:
+             row = await self._planner.update_decision_status(
+                 decision.id,
+@@ -483,6 +491,8 @@
+         access_token = self._encryptor.decrypt(account.access_token_encrypted)
+         upstream_account_id = account.chatgpt_account_id
+         usage = WarmupUsage(input_tokens=0, output_tokens=0, cached_input_tokens=0, reasoning_tokens=None)
++        if await local_reserve.blocked_until(account.id) is not None:
++            raise RuntimeError(local_reserve.MESSAGE)
+         async for event_block in stream_responses(
+             payload,
+             headers,
+--- a/app/main.py
++++ b/app/main.py
+@@ -851,6 +851,8 @@
+     app.include_router(api_keys_api.router)
+     app.include_router(model_sources_api.router)
+     app.include_router(health_api.router)
++    from app.modules.main_account import router as main_account_router
++    app.include_router(main_account_router)
+ 
+     static_dir = Path(__file__).parent / "static"
+     index_html = static_dir / "index.html"
