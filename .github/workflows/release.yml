@@ -1,0 +1,52 @@
+name: Publish source release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BEFORE: ${{ github.event.before }}
+    steps:
+      - name: Release the exact pushed commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(gh api "repos/$GH_REPO/contents/VERSION?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw+json')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION"; exit 1; }
+
+          # Reserve the version tag atomically. Never move a previous release.
+          tag="v$version"
+          reserve() {
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent 2>/dev/null ||
+              [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          }
+          if ! reserve; then
+            tag="v$version+build.$GITHUB_RUN_ID"
+            reserve
+          fi
+          if gh release view "$tag" --json url --jq .url 2>/dev/null; then
+            exit 0
+          fi
+
+          latest=false
+          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]; then
+            latest=true
+          fi
+          title=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0]' | cut -c1-150)
+          base="$GITHUB_SERVER_URL/$GH_REPO"
+          notes="Source release for Apple Silicon and macOS 13 or later.
+
+          [Build and setup instructions]($base/blob/$GITHUB_SHA/README.md#getting-started) · [Changes in this push]($base/compare/$BEFORE...$GITHUB_SHA)"
+          gh release create "$tag" --verify-tag --latest="$latest" \
+            --title "Codex LB Menu ${tag#v} · $title" --notes "$notes"

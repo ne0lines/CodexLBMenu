@@ -168,3 +168,7 @@ The Swift app starts a private Python child process on loopback. Account managem
 A GitHub fork of [sm1ee/codex-lb-statusbar](https://github.com/sm1ee/codex-lb-statusbar/tree/d647e19ee4a276d162167aa0725ad9859f638f9a) with an embedded [Soju06/codex-lb](https://github.com/Soju06/codex-lb) engine. The original status bar repository has no explicit license at the fork point. The engine's MIT license applies to that component. No blanket license is asserted for the combined project.
 
 Independent community project. Unaffiliated with OpenAI.
+
+## Releases
+
+Every push to `main` publishes a [GitHub source release](https://github.com/ne0lines/CodexLBMenu/releases) for that exact commit. Bump `VERSION` for a new app version. If that version already has a tag on a different commit, the workflow appends `+build.<run-id>` to the release tag. The app version stays unchanged. Existing tags never move.
