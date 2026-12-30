@@ -42,7 +42,7 @@ final class EmbeddedEngine {
                 self.access = nil
                 switch finished.terminationStatus {
                 case 48: self.onChange?("Port \(MenuProfile.port) is already in use. The other service was left running.")
-                case 65: self.onChange?("Could not verify the local account database and encryption key.")
+                case 65: self.onChange?("Cannot open ~/.codex-lb. Check permissions and the matching database and key. No credentials were replaced.")
                 default: self.onChange?("Local engine stopped (\(finished.terminationStatus)).")
                 }
             }

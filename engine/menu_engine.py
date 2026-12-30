@@ -63,6 +63,25 @@ def check_profile(directory):
     return accounts, protected
 
 
+def prepare_profile(directory):
+    """Called only after binding the proxy. Never recreate part of an existing profile."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if any(directory.iterdir()):
+        check_profile(directory)
+        return
+
+    # Create the key before migrations, even if the user quits before adding an account.
+    # Exclusive creation also guards against a concurrent initializer.
+    from cryptography.fernet import Fernet
+    key = directory / "encryption.key"
+    with key.open("xb") as output:
+        os.fchmod(output.fileno(), 0o600)
+        output.write(Fernet.generate_key())
+        output.flush()
+        os.fsync(output.fileno())
+    # Normal engine startup runs the schema migrations and creates store.db.
+
+
 class MenuAPI:
     """Keep codex-lb's own login checks behind a per-launch management boundary."""
 
@@ -143,14 +162,14 @@ def main():
             if exc.errno == errno.EADDRINUSE:
                 raise SystemExit(48)
             raise
-        if not args.preview:
-            try:
-                check_profile(directory)
-            except Exception:
-                raise SystemExit(65) from None
         instance, secret = sys.stdin.buffer.readline(256).strip().split()
         if len(instance) < 32 or len(secret) < 32:
             raise SystemExit(64)
+        if not args.preview:
+            try:
+                prepare_profile(directory)
+            except Exception:
+                raise SystemExit(65) from None
         serve(listener, instance, secret)
 
 

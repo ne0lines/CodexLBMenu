@@ -12,11 +12,15 @@ from urllib.parse import urlparse, parse_qs
 from unittest.mock import patch
 
 sys.path.insert(0, sys.prefix)
-from menu_engine import MenuAPI, check_profile, configure
+from menu_engine import MenuAPI, check_profile, configure, prepare_profile
 
 
 def exercise(directory):
     configure(directory, 12455)
+    prepare_profile(directory)
+    key = directory / "encryption.key"
+    original_key = key.read_bytes()
+    assert key.stat().st_mode & 0o777 == 0o600
     os.environ.update(CODEX_LB_MODEL_REGISTRY_ENABLED="false", CODEX_LB_USAGE_REFRESH_ENABLED="false")
     from fastapi.testclient import TestClient
     from app.main import app
@@ -59,6 +63,10 @@ def exercise(directory):
         client.headers.update({"x-menu-session": "private"})
         assert client.get("/api/dashboard-auth/session").json()["authenticated"]
         assert accounts() == []
+        assert client.get("/api/dashboard-auth/session").json()["role"] == "admin"
+        prepare_profile(directory)
+        assert check_profile(directory) == (0, 0)
+        assert key.read_bytes() == original_key
         assert sign_in() == "success"
         account, = accounts()
         assert sign_in(account["accountId"]) == "success"
@@ -94,8 +102,12 @@ def exercise(directory):
             assert guard.load_selection().model_dump() == data
             assert check_profile(directory) == (2, 1)
         print("PASS main account switch, persistence, invalid account rejection and reserve transfer")
+    prepare_profile(directory)
+    assert check_profile(directory) == (2, 1)
+    assert key.read_bytes() == original_key
+    print("PASS first launch, empty restart and existing encrypted accounts")
     print("PASS private management, browser, targeted reauth, wrong identity, device, encrypted profile")
 
 
 with tempfile.TemporaryDirectory() as temp:
-    exercise(Path(temp))
+    exercise(Path(temp) / "new-profile")

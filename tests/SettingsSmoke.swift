@@ -121,7 +121,7 @@ private enum SettingsSmoke {
         while !engine.running { try await Task.sleep(nanoseconds: 100_000_000) }
         let session = try await client.getSession()
         let overview = try await client.fetchOverview()
-        precondition(session.authenticated && overview.accounts.isEmpty)
+        precondition(session.authenticated && session.role == "admin" && overview.accounts.isEmpty)
         print("PASS isolated embedded engine and native Swift client")
     }
 }
