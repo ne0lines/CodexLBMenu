@@ -470,6 +470,12 @@ extension StatusBarLogicTests {
         func a(_ h: Double?, _ w: Double?, _ id: String = "a") -> QuotaSample {
             QuotaSample(id: id, fiveHour: h, weekly: w)
         }
+        var video = ResetTracker()
+        assert(video.update([a(90, 90), a(90, 100, "b")]) == nil && !video.weeklyReset)
+        assert(video.update([a(100, 90), a(100, 100, "b")]) == .multiple && !video.weeklyReset)
+        _ = video.update([a(100, 90), a(90, 100, "b")])
+        assert(video.update([a(100, 100), a(100, 100, "b")]) == .multiple && video.weeklyReset)
+        assert(video.update([a(100, 100)]) == nil && !video.weeklyReset)
         var tracker = ResetTracker()
         assert(tracker.update([a(100, 100)]) == nil)
         assert(tracker.update([a(99.99, 90)]) == nil)

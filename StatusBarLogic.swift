@@ -1178,6 +1178,7 @@ struct QuotaSample {
 }
 
 struct ResetTracker {
+    private(set) var weeklyReset = false
     private var last: [String: QuotaSample] = [:]
 
     mutating func update(_ samples: [QuotaSample]) -> ResetEvent? {
@@ -1200,6 +1201,7 @@ struct ResetTracker {
                 weekly: observe(sample.weekly, previous?.weekly, .weekly))
         }
         last = next
+        weeklyReset = events.contains(.weekly)
         if changed.count > 1 { return .multiple }
         if events.contains(.weekly) { return .weekly }
         return events.first

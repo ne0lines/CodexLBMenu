@@ -59,9 +59,13 @@ Choose a combined meter or individual accounts. Adjust brightness, enable the ke
 <tr>
 <td valign="top">
 
-### Sounds
+### Resets
 
 The app checks [codex-resets.com](https://codex-resets.com/api/resets) every five minutes. Scheduled resets appear above Usage with a countdown before W in the combined meter. Choose **Reset announcement** to hear new announcements after the first check. Audio files stay on your Mac.
+
+Settings → Resets supports separate full-screen video switches for weekly quota returning to 100% and new reset announcements. Both default to off. Set each delay in tenths of a second from sound start. Without a sound, timing starts at detection. Preview tests the combination even when disabled.
+
+The video is local. Place a QuickTime movie at `~/Library/Application Support/CodexLBMenu/ResetVideo.mov` before opening Settings. Use HEVC with alpha for a transparent overlay. The app mutes the movie and stops it after 30 seconds at most.
 
 Pick your own audio files. Weekly wins when both windows reset together. A simultaneous reset across accounts plays just the multiple-account sound.
 

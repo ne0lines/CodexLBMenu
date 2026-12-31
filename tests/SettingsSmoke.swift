@@ -117,7 +117,7 @@ private enum SettingsSmoke {
         }
         let delegate = AppDelegate()
         try delegate.inspectMeters()
-        print("PASS Accounts, General, Sounds, Colors, custom audio import and persistence and combined meters")
+        print("PASS Accounts, General, Resets, Colors, custom audio import and persistence and combined meters")
         if CommandLine.arguments.contains("--check-accounts") {
             let snapshot = try await PreviewAccounts.load()
             print(snapshot.accounts.map { $0.presentation.label }.sorted())
