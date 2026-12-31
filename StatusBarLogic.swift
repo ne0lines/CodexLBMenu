@@ -1159,7 +1159,22 @@ struct QuotaTotal {
     }
 }
 
+enum CelebrationTrigger: String {
+    case weekly = "resetVideoWeekly"
+    case multiple = "resetVideoMultiple"
+    case announcement = "resetVideoAnnouncement"
+}
+
 enum ResetEvent: String, CaseIterable {
+    var celebration: CelebrationTrigger? {
+        switch self {
+        case .fiveHour: return nil
+        case .weekly: return .weekly
+        case .multiple: return .multiple
+        case .announcement: return .announcement
+        }
+    }
+
     case fiveHour, weekly, multiple, announcement
     var title: String {
         switch self {
@@ -1178,7 +1193,6 @@ struct QuotaSample {
 }
 
 struct ResetTracker {
-    private(set) var weeklyReset = false
     private var last: [String: QuotaSample] = [:]
 
     mutating func update(_ samples: [QuotaSample]) -> ResetEvent? {
@@ -1201,7 +1215,6 @@ struct ResetTracker {
                 weekly: observe(sample.weekly, previous?.weekly, .weekly))
         }
         last = next
-        weeklyReset = events.contains(.weekly)
         if changed.count > 1 { return .multiple }
         if events.contains(.weekly) { return .weekly }
         return events.first

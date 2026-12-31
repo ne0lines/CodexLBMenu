@@ -2552,10 +2552,10 @@ private final class ResetSounds {
                         weekly: $0.usage?.secondaryRemainingPercent)
         })
         guard let event else { return }
-        try? play(event, video: tracker.weeklyReset ? .weekly : nil)
+        try? play(event, video: event.celebration)
     }
 
-    func play(_ event: ResetEvent, video: ResetVideo.Trigger? = nil, preview: Bool = false) throws {
+    func play(_ event: ResetEvent, video: CelebrationTrigger? = nil, preview: Bool = false) throws {
         guard let clip = try SoundLibrary.shared.clip(event) else { return }
         let player = try clip.makePlayer()
         current?.stop()
@@ -2638,19 +2638,17 @@ private enum ForegroundMovie {
 private final class ResetVideo: NSObject {
     static let shared = ResetVideo()
     static let file = SoundLibrary.shared.directory.deletingLastPathComponent().appendingPathComponent("ResetVideo.mov")
-    enum Trigger: String {
-        case weekly = "resetVideoWeekly"
-        case announcement = "resetVideoAnnouncement"
-    }
+    private var backgroundLoop: AVPlayerLooper?
+    private var foregroundLoop: AVPlayerLooper?
     private var panel: NSPanel?
     private var player: AVPlayer?
     private var front: AVPlayerLayer?
     private var started = false
     private weak var soundtrack: AVAudioPlayer?
     private var clock: Timer?
-    private var active: Trigger?
+    private var active: CelebrationTrigger?
 
-    func prepareIfEnabled(_ trigger: Trigger, sound: AVAudioPlayer, preview: Bool = false) {
+    func prepareIfEnabled(_ trigger: CelebrationTrigger, sound: AVAudioPlayer, preview: Bool = false) {
         guard preview || (!MenuProfile.preview && UserDefaults.standard.bool(forKey: trigger.rawValue)) else { return }
         let delay = UserDefaults.standard.double(forKey: trigger.rawValue + "Delay")
         guard delay < sound.duration, let screen = NSScreen.main,
@@ -2667,8 +2665,8 @@ private final class ResetVideo: NSObject {
         window.hidesOnDeactivate = false
         window.level = .screenSaver
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        let item = AVPlayerItem(url: Self.file)
-        let video = AVPlayer(playerItem: item)
+        let video = AVQueuePlayer()
+        backgroundLoop = AVPlayerLooper(player: video, templateItem: AVPlayerItem(url: Self.file))
         video.isMuted = true
         let layer = AVPlayerLayer(player: video)
         layer.videoGravity = .resizeAspectFill
@@ -2676,7 +2674,8 @@ private final class ResetVideo: NSObject {
         window.contentView?.layer = layer
         window.contentView?.wantsLayer = true
         if let url = ForegroundMovie.file {
-            let overlay = AVPlayer(url: url)
+            let overlay = AVQueuePlayer()
+            foregroundLoop = AVPlayerLooper(player: overlay, templateItem: AVPlayerItem(url: url))
             overlay.isMuted = true
             let top = AVPlayerLayer(player: overlay)
             top.videoGravity = .resizeAspectFill
@@ -2704,15 +2703,16 @@ private final class ResetVideo: NSObject {
 
     private func updateFrame(delay: TimeInterval) {
         guard let sound = soundtrack, sound.isPlaying, let window = panel,
-              let video = player, let item = video.currentItem, item.status != .failed,
+              let video = player, backgroundLoop?.status != .failed, video.status != .failed,
+              video.currentItem?.status != .failed,
               let layer = window.contentView?.layer as? AVPlayerLayer else { stop(); return }
         let time = sound.currentTime
         guard time >= delay else { return }
-        if front?.player?.status == .failed || front?.player?.currentItem?.status == .failed {
+        if foregroundLoop?.status == .failed || front?.player?.status == .failed || front?.player?.currentItem?.status == .failed {
             removeFront()
         }
         if !started {
-            guard item.status == .readyToPlay else { return }
+            guard video.currentItem?.status == .readyToPlay else { return }
             if let top = front, top.player?.currentItem?.status != .readyToPlay {
                 if time - delay < 1 { return }
                 removeFront()
@@ -2731,30 +2731,20 @@ private final class ResetVideo: NSObject {
                 video.play()
             }
         }
-        let elapsed = video.currentTime().seconds
-        let remaining = min(sound.duration - time, item.duration.seconds - elapsed)
+        // A queue item starts at zero on every loop. Only the sound owns the fades.
+        let remaining = sound.duration - time
         guard remaining > 0 else { stop(); return }
-        if let top = front, let end = top.player?.currentItem?.duration.seconds, end.isFinite {
-            if elapsed >= end {
-                removeFront()
-            } else if end - elapsed < remaining {
-                let fade = ResetFade.opacity(elapsed: elapsed, remaining: end - elapsed)
-                let shared = ResetFade.opacity(elapsed: elapsed, remaining: remaining)
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                top.opacity = shared > 0 ? Float(min(1, fade / shared)) : 0
-                CATransaction.commit()
-            }
-        }
         window.alphaValue = layer.isReadyForDisplay
-            ? ResetFade.opacity(elapsed: elapsed, remaining: remaining) : 0
+            ? ResetFade.opacity(elapsed: time - delay, remaining: remaining) : 0
     }
 
-    func cancel(_ trigger: Trigger) {
+    func cancel(_ trigger: CelebrationTrigger) {
         if active == trigger { stop() }
     }
 
     private func removeFront() {
+        foregroundLoop?.disableLooping()
+        foregroundLoop = nil
         front?.player?.pause()
         front?.removeFromSuperlayer()
         front = nil
@@ -2766,6 +2756,8 @@ private final class ResetVideo: NSObject {
         clock?.invalidate()
         clock = nil
         soundtrack = nil
+        backgroundLoop?.disableLooping()
+        backgroundLoop = nil
         active = nil
         player?.pause()
         panel?.orderOut(nil)
@@ -2814,12 +2806,8 @@ private final class SoundOptions: NSView {
     private var previews: [Int: NSButton] = [:]
     private var delayLabels: [Int: NSTextField] = [:]
 
-    private func trigger(_ index: Int) -> ResetVideo.Trigger {
-        ResetEvent.allCases[index] == .weekly ? .weekly : .announcement
-    }
-
-    private func videoRow(_ index: Int) -> NSStackView {
-        let key = trigger(index).rawValue
+    private func videoRow(_ index: Int, trigger: CelebrationTrigger) -> NSStackView {
+        let key = trigger.rawValue
         let available = FileManager.default.fileExists(atPath: ResetVideo.file.path)
         let toggle = NSButton(checkboxWithTitle: "Fullscreen celebration", target: self, action: #selector(toggleVideo(_:)))
         toggle.tag = index
@@ -2849,20 +2837,21 @@ private final class SoundOptions: NSView {
     }
 
     @objc private func toggleVideo(_ button: NSButton) {
-        let event = trigger(button.tag)
+        guard let event = ResetEvent.allCases[button.tag].celebration else { return }
         UserDefaults.standard.set(button.state == .on, forKey: event.rawValue)
         if button.state == .off { ResetVideo.shared.cancel(event) }
     }
 
     @objc private func changeDelay(_ stepper: NSStepper) {
         let seconds = (stepper.doubleValue * 10).rounded() / 10
-        UserDefaults.standard.set(seconds, forKey: trigger(stepper.tag).rawValue + "Delay")
+        guard let trigger = ResetEvent.allCases[stepper.tag].celebration else { return }
+        UserDefaults.standard.set(seconds, forKey: trigger.rawValue + "Delay")
         delayLabels[stepper.tag]?.stringValue = String(format: "Delay %.1f s", seconds)
     }
 
     @objc private func previewVideo(_ button: NSButton) {
         stopPreview()
-        do { try player.play(ResetEvent.allCases[button.tag], video: trigger(button.tag), preview: true) }
+        do { try player.play(ResetEvent.allCases[button.tag], video: ResetEvent.allCases[button.tag].celebration, preview: true) }
         catch { NSAlert(error: error).runModal() }
     }
 
@@ -2876,7 +2865,7 @@ private final class SoundOptions: NSView {
         super.init(frame: .zero)
         let heading = NSTextField(labelWithString: "Reset sounds and video")
         heading.font = .systemFont(ofSize: 17, weight: .semibold)
-        let explanation = NSTextField(wrappingLabelWithString: "Video plays only during the sound. Delay starts with the sound. Video fades in over 0.5 s and out over 2.5 s.")
+        let explanation = NSTextField(wrappingLabelWithString: "Video loops until the sound ends. Delay starts with the sound. Video fades in over 0.5 s and out over 2.5 s.")
         let note = NSTextField(wrappingLabelWithString: "If both limits reset for one account, only Weekly plays. If several accounts reset in the same 30-second refresh, only Multiple accounts plays.")
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -2917,8 +2906,8 @@ private final class SoundOptions: NSView {
             row.spacing = 6
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            if event == .weekly || event == .announcement {
-                let video = videoRow(index)
+            if let trigger = event.celebration {
+                let video = videoRow(index, trigger: trigger)
                 stack.addArrangedSubview(video)
                 video.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
