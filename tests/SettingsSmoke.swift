@@ -110,7 +110,7 @@ private enum SettingsSmoke {
         let reopened = SoundLibrary(directory: library.directory)
         let removed = try reopened.clip(.fiveHour)
         precondition(removed == nil)
-        for event in [ResetEvent.weekly, .multiple] {
+        for event in [ResetEvent.weekly, .multiple, .announcement] {
             let sound = try reopened.clip(event)!
             let player = try sound.makePlayer()
             precondition(player.duration > 0 && sound.name == source.lastPathComponent)
@@ -147,7 +147,7 @@ extension AppDelegate {
         let now = Date()
         let countdown = FiveHourCountdown([(46, now.addingTimeInterval(3600)), (0, now.addingTimeInterval(720)), (0, nil)], now: now)
         let image = quotaMeterImage(totals.map { $0.fill }, totals: totals, countdown: countdown, meterStyle: .combined,
-                                    colorMode: .full, labels: ["W", "5h"])
+                                    colorMode: .full, labels: ["↻ 1h 2m   W", "5h"])
         precondition(image.size.width > 190 && image.size.height == 19)
         let rep = image.representations.last as! NSBitmapImageRep
         NSGraphicsContext.saveGraphicsState()

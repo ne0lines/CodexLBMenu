@@ -1160,12 +1160,13 @@ struct QuotaTotal {
 }
 
 enum ResetEvent: String, CaseIterable {
-    case fiveHour, weekly, multiple
+    case fiveHour, weekly, multiple, announcement
     var title: String {
         switch self {
         case .fiveHour: return "5h reset"
         case .weekly: return "Weekly reset"
         case .multiple: return "Multiple accounts"
+        case .announcement: return "Reset announcement"
         }
     }
 }
@@ -1222,5 +1223,48 @@ struct FiveHourCountdown {
         guard let nearest = resets.min() else { return nil }
         minutes = Int(ceil(nearest.timeIntervalSince(now) / 60))
         nextChange = nearest.addingTimeInterval(-Double(minutes - 1) * 60)
+    }
+}
+
+struct ResetSchedule: Decodable {
+    struct Event: Decodable {
+        let tweet_id: String?
+        let notification_id: String?
+        let scheduled_for: String
+
+        var date: Date? {
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return parser.date(from: scheduled_for) ?? ISO8601DateFormatter().date(from: scheduled_for)
+        }
+    }
+    let scheduled: Event?
+    struct Announcement: Decodable {
+        let tweet_id: String?
+        let notification_id: String?
+    }
+    let events: [Announcement]?
+
+    func announcements(previous: [String]?, now: Date = Date()) -> (seen: [String], notify: Bool) {
+        var ids = (events ?? []).compactMap { $0.tweet_id ?? $0.notification_id }
+        if upcoming(now: now) != nil, let event = scheduled {
+            ids.insert(event.tweet_id ?? event.notification_id ?? event.scheduled_for, at: 0)
+        }
+        let known = Set(previous ?? [])
+        let current = Set(ids)
+        return (Array(current.union((previous ?? []).filter { !current.contains($0) }.suffix(200))).sorted(),
+                previous != nil && !current.isSubset(of: known))
+    }
+
+    func upcoming(now: Date = Date()) -> Date? {
+        guard let date = scheduled?.date, date > now else { return nil }
+        return date
+    }
+
+    static func countdown(to date: Date, now: Date = Date()) -> (text: String, nextChange: Date)? {
+        guard date > now else { return nil }
+        let minutes = Int(ceil(date.timeIntervalSince(now) / 60))
+        let text = minutes >= 60 ? "\(minutes / 60)h \(minutes % 60)m" : "\(minutes)m"
+        return ("↻ " + text, date.addingTimeInterval(-Double(minutes - 1) * 60))
     }
 }

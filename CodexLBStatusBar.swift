@@ -2572,12 +2572,12 @@ private final class SoundOptions: NSView {
         super.init(frame: .zero)
         let heading = NSTextField(labelWithString: "Quota reset sounds")
         heading.font = .systemFont(ofSize: 17, weight: .semibold)
-        let explanation = NSTextField(wrappingLabelWithString: "Choose an audio file to play when quota returns to 100%. The app keeps a local copy. Remove it to turn that sound off.")
+        let explanation = NSTextField(wrappingLabelWithString: "Play a sound for new announcements from codex-resets.com or when quota returns to 100%. Remove the local copy to mute it.")
         let note = NSTextField(wrappingLabelWithString: "If both limits reset for one account, only Weekly plays. If several accounts reset in the same 30-second refresh, only Multiple accounts plays.")
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 16
+        stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         for field in [explanation, note] {
@@ -3445,7 +3445,35 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var isMenuOpen = false
     private var lastRefreshedAt: Date?
     private var refreshTimer: Timer?
+    private let announcementSounds = ResetSounds()
+    private var scheduledReset: Date?
+    private var nextScheduleCheck = Date.distantPast
     private var countdownTimer: Timer?
+
+    private func checkSchedule() {
+        guard !MenuProfile.preview, Date() >= nextScheduleCheck else { return }
+        nextScheduleCheck = Date().addingTimeInterval(300)
+        Task {
+            let url = URL(string: "https://codex-resets.com/api/resets")!
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            guard let (data, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let schedule = try? JSONDecoder().decode(ResetSchedule.self, from: data) else { return }
+            let defaults = UserDefaults.standard
+            let key = "seenResetAnnouncements"
+            let previous = defaults.stringArray(forKey: key)
+            let result = schedule.announcements(previous: previous)
+            if result.seen != previous { defaults.set(result.seen, forKey: key) }
+            if result.notify { try? announcementSounds.play(.announcement) }
+            let date = schedule.upcoming()
+            guard date != scheduledReset else { return }
+            scheduledReset = date
+            updateStatusTitle()
+            rebuildMenu(updateVisiblePanel: true)
+        }
+    }
     private var accountMutations: [String: AccountMutation] = [:]
     private var reauthFlows: [String: ReauthFlow] = [:]
     private var startingSignIn: UUID?
@@ -3534,8 +3562,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
         engine.start()
+        checkSchedule()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                self?.checkSchedule()
                 await self?.refresh()
             }
         }
@@ -3790,14 +3820,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 isCountedForQuota(status: $0.status) && ($0.windowMinutesPrimary ?? 300) == 300
             }.map { ($0.usage?.primaryRemainingPercent, $0.usage?.primaryRemainingPercent == Double(100 - $0.withheld) ? nil : $0.resetAtPrimary) }
             countdown = FiveHourCountdown(readings)
-            if let countdown {
-                // Tick on the reset's minute boundary, independently of the 30-second data poll.
-                let timer = Timer(fire: countdown.nextChange, interval: 0, repeats: false) { [weak self] _ in
-                    Task { @MainActor in self?.updateStatusTitle() }
+        }
+        let reset = scheduledReset.flatMap { ResetSchedule.countdown(to: $0) }
+        if let next = [countdown?.nextChange, reset?.nextChange].compactMap({ $0 }).min() {
+            let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let date = self.scheduledReset, date <= Date() {
+                        self.scheduledReset = nil
+                        self.rebuildMenu(updateVisiblePanel: true)
+                    }
+                    self.updateStatusTitle()
                 }
-                countdownTimer = timer
-                RunLoop.main.add(timer, forMode: .common)
             }
+            countdownTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
         }
         var totals: [QuotaTotal] = []
         var meterValues: [Double?] = []
@@ -3858,7 +3895,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 if fiveHours.reported == 0 && week.reported == 0 && summary.monthly != nil {
                     append("M", QuotaTotal(displayed.map { $0.usage?.monthlyRemainingPercent }))
                 } else {
-                    if items.secondary { append("W", week) }
+                    if items.secondary { append(reset.map { $0.text + "   W" } ?? "W", week) }
                     if items.primary || !items.secondary { append("5h", fiveHours) }
                 }
             }
@@ -4284,9 +4321,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                         return nil
                     }
                 )
-                let panels: [NSView] = !MenuProfile.preview && settings.showUsageSummary
-                    ? [accountsPanel, UsageSummaryView(overview: overview, period: settings.usagePeriod, chartStyle: settings.usageChartStyle)]
-                    : [accountsPanel]
+                var panels: [NSView] = [accountsPanel]
+                if let date = scheduledReset, date > Date() {
+                    let panel = RoundedPanelView(width: VisualStyle.menuWidth, height: 36)
+                    let formatter = DateFormatter()
+                    formatter.setLocalizedDateFormatFromTemplate("MMMdjmmz")
+                    let header = sectionHeader("Scheduled reset", meta: formatter.string(from: date))
+                    header.toolTip = "codex-resets.com"
+                    panel.addSubview(header)
+                    NSLayoutConstraint.activate([
+                        header.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 12),
+                        header.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12),
+                        header.centerYAnchor.constraint(equalTo: panel.centerYAnchor)
+                    ])
+                    panels.append(panel)
+                }
+                if !MenuProfile.preview && settings.showUsageSummary {
+                    panels.append(UsageSummaryView(overview: overview, period: settings.usagePeriod, chartStyle: settings.usageChartStyle))
+                }
                 menu.addItem(viewItem(StackedPanelView(panels: panels)))
             } else {
                 menu.addItem(viewItem(StatusMessageView(

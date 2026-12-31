@@ -61,6 +61,8 @@ Choose a combined meter or individual accounts. Adjust brightness, enable the ke
 
 ### Sounds
 
+The app checks [codex-resets.com](https://codex-resets.com/api/resets) every five minutes. Scheduled resets appear above Usage with a countdown before W in the combined meter. Choose **Reset announcement** to hear new announcements after the first check. Audio files stay on your Mac.
+
 Pick your own audio files. Weekly wins when both windows reset together. A simultaneous reset across accounts plays just the multiple-account sound.
 
 <img src="docs/images/sounds.png" alt="Three custom audio file pickers for quota resets">
