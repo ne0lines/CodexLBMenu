@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 enum QuotaTone {
     case green
@@ -1291,4 +1292,12 @@ enum ResetFade {
         let scale = min(1, (elapsed + remaining) / 3)
         return min(1, elapsed / (0.5 * scale), remaining / (2.5 * scale))
     }
+}
+
+// AVPlayerItem reports presentation pixels. Core Animation lays out layers in points.
+func foregroundFrame(pixels: CGSize, bounds: CGRect, scale: CGFloat) -> CGRect? {
+    guard pixels.width > 0, pixels.height > 0, scale > 0, !bounds.isEmpty else { return nil }
+    let size = CGSize(width: pixels.width / scale, height: pixels.height / scale)
+    return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                  width: size.width, height: size.height)
 }

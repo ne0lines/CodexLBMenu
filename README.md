@@ -65,7 +65,7 @@ The app checks [codex-resets.com](https://codex-resets.com/api/resets) every fiv
 
 Settings → Resets supports separate full-screen video switches for Weekly reset, Multiple accounts and Reset announcement. All default to off. Simultaneous account resets use the Multiple accounts sound, switch and delay. Set each delay in tenths of a second from sound start. Each video loops at its own length until the sound ends. It fades in over 0.5 seconds and out over 2.5 seconds, shortening both proportionally for clips under three seconds after the delay. Preview tests the combination even when disabled.
 
-Use **Foreground video → Choose File…** to add a second, muted layer for all three events. It starts at the same time as the main video. Choose a transparent MOV to see both layers. MP4 and VP9 WebM are also supported. WebM conversion requires Homebrew FFmpeg and temporary space for a ProRes copy. Remove clears only the imported copy. Preview uses the selected sound and both videos.
+Use **Foreground video → Choose File…** to add a second, muted layer for all three events. It starts with the main video and stays centered at its original pixel size over the full-screen background. Choose a transparent MOV to see both layers. MP4 and VP9 WebM are also supported. WebM conversion requires Homebrew FFmpeg and temporary space for a ProRes copy. Remove clears only the imported copy. Preview uses the selected sound and both videos.
 
 The video is local. Place a QuickTime movie at `~/Library/Application Support/CodexLBMenu/ResetVideo.mov` before opening Settings. Use HEVC with alpha for a transparent overlay. The app mutes the movie.
 

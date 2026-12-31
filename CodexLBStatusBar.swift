@@ -2678,9 +2678,7 @@ private final class ResetVideo: NSObject {
             foregroundLoop = AVPlayerLooper(player: overlay, templateItem: AVPlayerItem(url: url))
             overlay.isMuted = true
             let top = AVPlayerLayer(player: overlay)
-            top.videoGravity = .resizeAspectFill
-            top.frame = layer.bounds
-            top.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            top.videoGravity = .resizeAspect
             top.isOpaque = false
             top.zPosition = 1
             layer.addSublayer(top)
@@ -2710,6 +2708,15 @@ private final class ResetVideo: NSObject {
         guard time >= delay else { return }
         if foregroundLoop?.status == .failed || front?.player?.status == .failed || front?.player?.currentItem?.status == .failed {
             removeFront()
+        }
+        if let top = front, let size = top.player?.currentItem?.presentationSize,
+           let frame = foregroundFrame(pixels: size, bounds: layer.bounds, scale: window.backingScaleFactor),
+           top.frame != frame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            top.contentsScale = window.backingScaleFactor
+            top.frame = frame
+            CATransaction.commit()
         }
         if !started {
             guard video.currentItem?.status == .readyToPlay else { return }

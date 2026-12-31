@@ -5,6 +5,11 @@ private enum StatusBarLogicTests {
     static func main() {
         aggregationAndAlertTests()
         resetTests()
+        let screen = CGRect(x: 0, y: 0, width: 3440, height: 1440)
+        let movie = CGSize(width: 512, height: 512)
+        assert(foregroundFrame(pixels: movie, bounds: screen, scale: 1) == CGRect(x: 1464, y: 464, width: 512, height: 512))
+        assert(foregroundFrame(pixels: movie, bounds: screen, scale: 2) == CGRect(x: 1592, y: 592, width: 256, height: 256))
+        assert(foregroundFrame(pixels: .zero, bounds: screen, scale: 1) == nil)
         assert(ResetFade.opacity(elapsed: 0, remaining: 5) == 0)
         assert(ResetFade.opacity(elapsed: 0.25, remaining: 4.75) == 0.5)
         assert(ResetFade.opacity(elapsed: 0.5, remaining: 4.5) == 1)
