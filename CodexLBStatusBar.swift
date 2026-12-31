@@ -2552,16 +2552,85 @@ private final class ResetSounds {
                         weekly: $0.usage?.secondaryRemainingPercent)
         })
         guard let event else { return }
-        try? play(event)
-        if tracker.weeklyReset { ResetVideo.shared.playIfEnabled(.weekly) }
+        try? play(event, video: tracker.weeklyReset ? .weekly : nil)
     }
 
-    func play(_ event: ResetEvent) throws {
+    func play(_ event: ResetEvent, video: ResetVideo.Trigger? = nil, preview: Bool = false) throws {
         guard let clip = try SoundLibrary.shared.clip(event) else { return }
         let player = try clip.makePlayer()
         current?.stop()
         current = player
+        player.prepareToPlay()
+        if let video { ResetVideo.shared.prepareIfEnabled(video, sound: player, preview: preview) }
         guard player.play() else { throw ClientError.transport("Could not play this audio file.") }
+    }
+}
+
+private enum ForegroundMovie {
+    static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CodexLBMenu/Foreground", isDirectory: true)
+
+    static var file: URL? {
+        let name = UserDefaults.standard.string(forKey: "resetForegroundMovie") ?? ""
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+        let url = directory.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static func remove() throws {
+        if let file { try FileManager.default.removeItem(at: file) }
+        UserDefaults.standard.removeObject(forKey: "resetForegroundMovie")
+    }
+
+    private static func run(_ path: String, _ arguments: [String]) throws {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: path)
+        task.arguments = arguments
+        try task.run()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else {
+            throw ClientError.transport("Could not convert WebM. Try a QuickTime movie with transparency.")
+        }
+    }
+
+    static func save(_ source: URL) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temp = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: temp) }
+        let webm = source.pathExtension.lowercased() == "webm"
+        let name = webm ? source.deletingPathExtension().lastPathComponent + ".mov" : source.lastPathComponent
+        let staged = temp.appendingPathComponent(name)
+        if webm {
+            guard let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first(where: fm.isExecutableFile(atPath:)) else {
+                throw ClientError.transport("WebM import requires FFmpeg. You can also choose a MOV or MP4 file.")
+            }
+            let intermediate = temp.appendingPathComponent(UUID().uuidString + ".mov")
+            try run(ffmpeg, ["-nostdin", "-v", "error", "-c:v", "libvpx-vp9", "-i", source.path,
+                "-an", "-pix_fmt", "yuva444p10le", "-c:v", "prores_ks", "-profile:v", "4", "-qscale:v", "15",
+                "-threads", "6", intermediate.path])
+            try run("/usr/bin/avconvert", ["--source", intermediate.path, "--preset",
+                "PresetHEVC1920x1080WithAlpha", "--output", staged.path])
+        } else {
+            try fm.copyItem(at: source, to: staged)
+        }
+        let asset = AVURLAsset(url: staged)
+        guard try await asset.load(.isPlayable), try await asset.load(.duration).seconds > 0,
+              try await !asset.loadTracks(withMediaType: .video).isEmpty else {
+            throw ClientError.transport("Choose a playable video file.")
+        }
+        let old = file
+        let target = directory.appendingPathComponent(name)
+        if fm.fileExists(atPath: target.path) {
+            _ = try fm.replaceItemAt(target, withItemAt: staged)
+        } else {
+            try fm.moveItem(at: staged, to: target)
+        }
+        UserDefaults.standard.set(name, forKey: "resetForegroundMovie")
+        if let old, old != target, !fm.contentsEqual(atPath: old.path, andPath: target.path) {
+            try? fm.removeItem(at: old)
+        }
     }
 }
 
@@ -2575,31 +2644,19 @@ private final class ResetVideo: NSObject {
     }
     private var panel: NSPanel?
     private var player: AVPlayer?
-    private var timeout: Timer?
+    private var front: AVPlayerLayer?
+    private var started = false
+    private weak var soundtrack: AVAudioPlayer?
+    private var clock: Timer?
+    private var active: Trigger?
 
-    private var pending: [Trigger: Timer] = [:]
-    func playIfEnabled(_ trigger: Trigger, preview: Bool = false) {
+    func prepareIfEnabled(_ trigger: Trigger, sound: AVAudioPlayer, preview: Bool = false) {
         guard preview || (!MenuProfile.preview && UserDefaults.standard.bool(forKey: trigger.rawValue)) else { return }
-        cancel(trigger)
         let delay = UserDefaults.standard.double(forKey: trigger.rawValue + "Delay")
-        guard delay > 0 else { play(); return }
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.pending.removeValue(forKey: trigger) != nil else { return }
-                self.play()
-            }
-        }
-        pending[trigger] = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    func cancel(_ trigger: Trigger) {
-        pending.removeValue(forKey: trigger)?.invalidate()
-    }
-
-    func play() {
-        guard panel == nil, let screen = NSScreen.main,
+        guard delay < sound.duration, let screen = NSScreen.main,
               FileManager.default.fileExists(atPath: Self.file.path) else { return }
+        stop()
+        active = trigger
         let window = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         window.setFrame(screen.frame, display: false)
@@ -2618,30 +2675,98 @@ private final class ResetVideo: NSObject {
         layer.isOpaque = false
         window.contentView?.layer = layer
         window.contentView?.wantsLayer = true
+        if let url = ForegroundMovie.file {
+            let overlay = AVPlayer(url: url)
+            overlay.isMuted = true
+            let top = AVPlayerLayer(player: overlay)
+            top.videoGravity = .resizeAspectFill
+            top.frame = layer.bounds
+            top.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            top.isOpaque = false
+            top.zPosition = 1
+            layer.addSublayer(top)
+            front = top
+        }
         panel = window
         player = video
-        for name in [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(dismiss), name: name, object: item)
+        window.alphaValue = 0
+        // Prepare the layer during the delay. The sound owns the playback timeline.
+        soundtrack = sound
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.clock === timer else { return }
+                self.updateFrame(delay: delay)
+            }
         }
-        let timer = Timer(timeInterval: 30, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.dismiss() }
-        }
-        timeout = timer
+        clock = timer
         RunLoop.main.add(timer, forMode: .common)
-        window.orderFrontRegardless()
-        video.play()
     }
 
-    @objc func stop() {
-        for timer in pending.values { timer.invalidate() }
-        pending.removeAll()
-        dismiss()
+    private func updateFrame(delay: TimeInterval) {
+        guard let sound = soundtrack, sound.isPlaying, let window = panel,
+              let video = player, let item = video.currentItem, item.status != .failed,
+              let layer = window.contentView?.layer as? AVPlayerLayer else { stop(); return }
+        let time = sound.currentTime
+        guard time >= delay else { return }
+        if front?.player?.status == .failed || front?.player?.currentItem?.status == .failed {
+            removeFront()
+        }
+        if !started {
+            guard item.status == .readyToPlay else { return }
+            if let top = front, top.player?.currentItem?.status != .readyToPlay {
+                if time - delay < 1 { return }
+                removeFront()
+            }
+            started = true
+            window.orderFrontRegardless()
+            if let overlay = front?.player {
+                // Both players start at frame zero on the same host clock tick.
+                video.automaticallyWaitsToMinimizeStalling = false
+                overlay.automaticallyWaitsToMinimizeStalling = false
+                let start = CMClockGetTime(CMClockGetHostTimeClock()) + CMTime(value: 1, timescale: 30)
+                for track in [video, overlay] {
+                    track.setRate(1, time: .zero, atHostTime: start)
+                }
+            } else {
+                video.play()
+            }
+        }
+        let elapsed = video.currentTime().seconds
+        let remaining = min(sound.duration - time, item.duration.seconds - elapsed)
+        guard remaining > 0 else { stop(); return }
+        if let top = front, let end = top.player?.currentItem?.duration.seconds, end.isFinite {
+            if elapsed >= end {
+                removeFront()
+            } else if end - elapsed < remaining {
+                let fade = ResetFade.opacity(elapsed: elapsed, remaining: end - elapsed)
+                let shared = ResetFade.opacity(elapsed: elapsed, remaining: remaining)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                top.opacity = shared > 0 ? Float(min(1, fade / shared)) : 0
+                CATransaction.commit()
+            }
+        }
+        window.alphaValue = layer.isReadyForDisplay
+            ? ResetFade.opacity(elapsed: elapsed, remaining: remaining) : 0
     }
 
-    @objc private func dismiss() {
-        NotificationCenter.default.removeObserver(self)
-        timeout?.invalidate()
-        timeout = nil
+    func cancel(_ trigger: Trigger) {
+        if active == trigger { stop() }
+    }
+
+    private func removeFront() {
+        front?.player?.pause()
+        front?.removeFromSuperlayer()
+        front = nil
+    }
+
+    func stop() {
+        started = false
+        removeFront()
+        clock?.invalidate()
+        clock = nil
+        soundtrack = nil
+        active = nil
         player?.pause()
         panel?.orderOut(nil)
         panel = nil
@@ -2652,6 +2777,41 @@ private final class ResetVideo: NSObject {
 @MainActor
 private final class SoundOptions: NSView {
     private let player = ResetSounds()
+    private let movieName = NSTextField(labelWithString: "")
+    private let chooseMovie = NSButton(title: "Choose File…", target: nil, action: nil)
+    private let removeMovie = NSButton(title: "Remove", target: nil, action: nil)
+
+    private func refreshMovie() {
+        movieName.stringValue = ForegroundMovie.file?.lastPathComponent ?? "None"
+        movieName.toolTip = movieName.stringValue
+        chooseMovie.isEnabled = true
+        removeMovie.isEnabled = ForegroundMovie.file != nil
+    }
+
+    @objc private func importMovie() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.quickTimeMovie, .mpeg4Movie, UTType(filenameExtension: "webm") ?? .movie]
+        panel.message = "Choose a foreground video. Transparency keeps the background visible."
+        panel.beginSheetModal(for: window) { [weak self] result in
+            guard let self, result == .OK, let url = panel.url else { return }
+            self.movieName.stringValue = "Importing…"
+            self.chooseMovie.isEnabled = false
+            self.removeMovie.isEnabled = false
+            Task {
+                defer { self.refreshMovie() }
+                do { try await ForegroundMovie.save(url) }
+                catch { NSAlert(error: error).runModal() }
+            }
+        }
+    }
+
+    @objc private func deleteMovie() {
+        do { try ForegroundMovie.remove(); refreshMovie() }
+        catch { NSAlert(error: error).runModal() }
+    }
+
+    private var previews: [Int: NSButton] = [:]
     private var delayLabels: [Int: NSTextField] = [:]
 
     private func trigger(_ index: Int) -> ResetVideo.Trigger {
@@ -2680,7 +2840,7 @@ private final class SoundOptions: NSView {
         let preview = NSButton(title: "Preview", target: self, action: #selector(previewVideo(_:)))
         preview.tag = index
         toggle.isEnabled = available
-        preview.isEnabled = available
+        previews[index] = preview
         delay.isEnabled = available
         let row = NSStackView(views: [toggle, NSView.spacer(), label, delay, preview])
         row.spacing = 6
@@ -2702,8 +2862,8 @@ private final class SoundOptions: NSView {
 
     @objc private func previewVideo(_ button: NSButton) {
         stopPreview()
-        try? player.play(ResetEvent.allCases[button.tag])
-        ResetVideo.shared.playIfEnabled(trigger(button.tag), preview: true)
+        do { try player.play(ResetEvent.allCases[button.tag], video: trigger(button.tag), preview: true) }
+        catch { NSAlert(error: error).runModal() }
     }
 
     @objc private func stopPreview() {
@@ -2716,7 +2876,7 @@ private final class SoundOptions: NSView {
         super.init(frame: .zero)
         let heading = NSTextField(labelWithString: "Reset sounds and video")
         heading.font = .systemFont(ofSize: 17, weight: .semibold)
-        let explanation = NSTextField(wrappingLabelWithString: "Video delay starts when the sound starts, or at the event if no sound is set. Preview plays both together with the selected delay.")
+        let explanation = NSTextField(wrappingLabelWithString: "Video plays only during the sound. Delay starts with the sound. Video fades in over 0.5 s and out over 2.5 s.")
         let note = NSTextField(wrappingLabelWithString: "If both limits reset for one account, only Weekly plays. If several accounts reset in the same 30-second refresh, only Multiple accounts plays.")
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -2769,6 +2929,19 @@ private final class SoundOptions: NSView {
             rows.append((name, play, remove))
             refresh(index)
         }
+        let movieTitle = NSTextField(labelWithString: "Foreground video")
+        movieTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        movieName.lineBreakMode = .byTruncatingMiddle
+        movieName.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        movieName.textColor = .secondaryLabelColor
+        chooseMovie.target = self
+        chooseMovie.action = #selector(importMovie)
+        removeMovie.target = self
+        removeMovie.action = #selector(deleteMovie)
+        let movieRow = NSStackView(views: [movieTitle, movieName, NSView.spacer(), chooseMovie, removeMovie])
+        stack.addArrangedSubview(movieRow)
+        movieRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        refreshMovie()
         stack.addArrangedSubview(note)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
@@ -2786,6 +2959,7 @@ private final class SoundOptions: NSView {
         row.name.toolTip = clip?.name
         row.play.isEnabled = clip != nil
         row.remove.isEnabled = clip != nil
+        previews[index]?.isEnabled = clip != nil && FileManager.default.fileExists(atPath: ResetVideo.file.path)
     }
 
     @objc private func chooseFile(_ sender: NSButton) {
@@ -3619,8 +3793,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             let result = schedule.announcements(previous: previous)
             if result.seen != previous { defaults.set(result.seen, forKey: key) }
             if result.notify {
-                try? announcementSounds.play(.announcement)
-                ResetVideo.shared.playIfEnabled(.announcement)
+                try? announcementSounds.play(.announcement, video: .announcement)
             }
             let date = schedule.upcoming()
             guard date != scheduledReset else { return }

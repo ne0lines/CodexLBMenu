@@ -5,6 +5,13 @@ private enum StatusBarLogicTests {
     static func main() {
         aggregationAndAlertTests()
         resetTests()
+        assert(ResetFade.opacity(elapsed: 0, remaining: 5) == 0)
+        assert(ResetFade.opacity(elapsed: 0.25, remaining: 4.75) == 0.5)
+        assert(ResetFade.opacity(elapsed: 0.5, remaining: 4.5) == 1)
+        assert(ResetFade.opacity(elapsed: 2.5, remaining: 2.5) == 1)
+        assert(ResetFade.opacity(elapsed: 3.75, remaining: 1.25) == 0.5)
+        assert(ResetFade.opacity(elapsed: 5, remaining: 0) == 0)
+        assert(ResetFade.opacity(elapsed: 0.25, remaining: 1.25) == 1)
         countdownTests()
         let fixture = Data(#"{"scheduled":{"scheduled_for":"2027-01-01T08:00:00.000Z"}}"#.utf8)
         let schedule = try! JSONDecoder().decode(ResetSchedule.self, from: fixture)

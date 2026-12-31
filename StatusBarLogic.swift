@@ -1270,3 +1270,12 @@ struct ResetSchedule: Decodable {
         return ("↻ " + text, date.addingTimeInterval(-Double(minutes - 1) * 60))
     }
 }
+
+enum ResetFade {
+    static func opacity(elapsed: TimeInterval, remaining: TimeInterval) -> Double {
+        guard elapsed >= 0, remaining > 0 else { return 0 }
+        // Compress both fades proportionally if less than three seconds are available.
+        let scale = min(1, (elapsed + remaining) / 3)
+        return min(1, elapsed / (0.5 * scale), remaining / (2.5 * scale))
+    }
+}

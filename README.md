@@ -63,9 +63,11 @@ Choose a combined meter or individual accounts. Adjust brightness, enable the ke
 
 The app checks [codex-resets.com](https://codex-resets.com/api/resets) every five minutes. Scheduled resets appear above Usage with a countdown before W in the combined meter. Choose **Reset announcement** to hear new announcements after the first check. Audio files stay on your Mac.
 
-Settings → Resets supports separate full-screen video switches for weekly quota returning to 100% and new reset announcements. Both default to off. Set each delay in tenths of a second from sound start. Without a sound, timing starts at detection. Preview tests the combination even when disabled.
+Settings → Resets supports separate full-screen video switches for weekly quota returning to 100% and new reset announcements. Both default to off. Set each delay in tenths of a second from sound start. Video requires a playing sound and stops when either clip ends. It fades in over 0.5 seconds and out over 2.5 seconds, shortening both proportionally for clips under three seconds after the delay. Preview tests the combination even when disabled.
 
-The video is local. Place a QuickTime movie at `~/Library/Application Support/CodexLBMenu/ResetVideo.mov` before opening Settings. Use HEVC with alpha for a transparent overlay. The app mutes the movie and stops it after 30 seconds at most.
+Use **Foreground video → Choose File…** to add a second, muted layer for both events. It starts at the same time as the main video. Choose a transparent MOV to see both layers. MP4 and VP9 WebM are also supported. WebM conversion requires Homebrew FFmpeg and temporary space for a ProRes copy. Remove clears only the imported copy. Preview uses the selected sound and both videos.
+
+The video is local. Place a QuickTime movie at `~/Library/Application Support/CodexLBMenu/ResetVideo.mov` before opening Settings. Use HEVC with alpha for a transparent overlay. The app mutes the movie.
 
 Pick your own audio files. Weekly wins when both windows reset together. A simultaneous reset across accounts plays just the multiple-account sound.
 
